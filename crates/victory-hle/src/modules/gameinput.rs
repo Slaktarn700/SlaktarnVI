@@ -158,6 +158,27 @@ fn mouse_sens() -> f32 {
     *SENS
 }
 
+fn pad_deadzone() -> f32 {
+    static DEADZONE: LazyLock<f32> = LazyLock::new(|| {
+        std::env::var("VICTORY_PAD_DEADZONE")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && (0.0..1.0).contains(v))
+            .unwrap_or(0.10)
+    });
+    *DEADZONE
+}
+
+fn apply_pad_deadzone(v: f32) -> f32 {
+    let deadzone = pad_deadzone();
+    let magnitude = v.abs();
+    if magnitude <= deadzone {
+        0.0
+    } else {
+        v.signum() * (magnitude - deadzone) / (1.0 - deadzone)
+    }
+}
+
 /// Invert mouse Y axis for `VICTORY_KBM_PC=1` (`VICTORY_MOUSE_INVERT_Y=1`).
 #[cfg(windows)]
 fn mouse_invert_y() -> bool {
@@ -1343,9 +1364,9 @@ mod host {
         (XINPUT_GAMEPAD_RIGHT_THUMB, RIGHT_STICK),
     ];
 
-    /// Raw values, no dead zone: titles apply their own.
+    /// Axes pass through `apply_pad_deadzone` (`VICTORY_PAD_DEADZONE`, default 0.10).
     pub(super) fn convert(pad: &XINPUT_GAMEPAD) -> PadState {
-        let stick = |v: i16| (f32::from(v) / 32767.0).max(-1.0);
+        let stick = |v: i16| apply_pad_deadzone((f32::from(v) / 32767.0).max(-1.0));
         PadState {
             buttons: BUTTONS
                 .iter()
@@ -1719,6 +1740,16 @@ mod host {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    #[test]
+    fn pad_deadzone_silences_rest_offset_and_preserves_full_deflection() {
+        assert_eq!(apply_pad_deadzone(1500.0 / 32767.0), 0.0);
+        assert_eq!(apply_pad_deadzone(-1500.0 / 32767.0), 0.0);
+        assert!((apply_pad_deadzone(1.0) - 1.0).abs() < 1e-6);
+        assert!((apply_pad_deadzone(-1.0) + 1.0).abs() < 1e-6);
+        let edge = apply_pad_deadzone(0.11);
+        assert!(edge > 0.0 && edge < 0.02);
+    }
 
     use super::*;
     use crate::HleResolver;
