@@ -88,6 +88,7 @@ class Settings:
     low_memory: bool = False  # for PCs with 16 GB
     pipeline_wait_ms: int = 30
     stats_overlay: bool = True
+    stats_overlay_style: str = "full"
     skip_intro: bool = True
     f4_capture: bool = False  # F4 saves the next frame (for bug reports)
     hw_log: bool = True
@@ -162,6 +163,7 @@ def launch_env(s: Settings) -> dict[str, str]:
         "VICTORY_AMBIENT_REFLECT": "1" if s.reflections_hold else "0",
         "VICTORY_PIPELINE_WAIT_MS": str(int(s.pipeline_wait_ms)),
         "VICTORY_PANEL": "1" if s.stats_overlay else "0",
+        "VICTORY_PANEL_STYLE": s.stats_overlay_style,
         "SKIP_INTRO": "1" if s.skip_intro else "0",
         "VICTORY_CARD_BUFFERS_MIN_KB": "64",
         "GAME_DIR": str(s.game_path()),
@@ -736,6 +738,11 @@ def run_window() -> int:
             self.stats_overlay = Toggle()
             rows.add("Stats overlay", "Real and final fps and the frame's parts. F3 shows and hides it.",
                      self.stats_overlay)
+            self.stats_overlay_style = QComboBox()
+            self.stats_overlay_style.addItem("Full", "full")
+            self.stats_overlay_style.addItem("Compact", "compact")
+            rows.add("Overlay style", "Compact shows real fps and frame time without a background.",
+                     self.stats_overlay_style)
             self.skip_intro = Toggle()
             rows.add("Skip the intro", "Presses Enter through the opening screens.", self.skip_intro)
             self.f4_capture = Toggle()
@@ -804,7 +811,7 @@ def run_window() -> int:
                     self.low_memory, self.stats_overlay, self.skip_intro, self.f4_capture, self.hw_log]
 
         def connect_changes(self) -> None:
-            for w in (self.resolution, self.frame_cap, self.upscaler, self.fsr_quality):
+            for w in (self.resolution, self.frame_cap, self.upscaler, self.fsr_quality, self.stats_overlay_style):
                 w.currentIndexChanged.connect(self.changed)
             for w in self.toggles() + [self.series_x, self.series_s]:
                 w.toggled.connect(self.changed)
@@ -828,6 +835,7 @@ def run_window() -> int:
             self.low_memory.setChecked(s.low_memory)
             self.pipeline_wait.setValue(int(s.pipeline_wait_ms))
             self.stats_overlay.setChecked(s.stats_overlay)
+            self.stats_overlay_style.setCurrentIndex(max(0, self.stats_overlay_style.findData(s.stats_overlay_style)))
             self.skip_intro.setChecked(s.skip_intro)
             self.f4_capture.setChecked(s.f4_capture)
             self.hw_log.setChecked(s.hw_log)
@@ -852,6 +860,7 @@ def run_window() -> int:
             s.low_memory = self.low_memory.isChecked()
             s.pipeline_wait_ms = self.pipeline_wait.value()
             s.stats_overlay = self.stats_overlay.isChecked()
+            s.stats_overlay_style = self.stats_overlay_style.currentData()
             s.skip_intro = self.skip_intro.isChecked()
             s.f4_capture = self.f4_capture.isChecked()
             s.hw_log = self.hw_log.isChecked()
@@ -1036,6 +1045,9 @@ def selftest() -> int:
     assert low["VICTORY_FRAME_INTERVAL_MS"] == "33.333" and low["VICTORY_FFX_SCALE"] == "0.5", low
     own = Settings(upscaler="game", frame_generation=True)
     assert "VICTORY_UPSCALER" not in launch_env(own) and "VICTORY_FIDELITYFX_FRAMEGEN" not in launch_env(own)
+    assert env["VICTORY_PANEL"] == "1" and env["VICTORY_PANEL_STYLE"] == "full"
+    compact = launch_env(Settings(stats_overlay=False, stats_overlay_style="compact"))
+    assert compact["VICTORY_PANEL"] == "0" and compact["VICTORY_PANEL_STYLE"] == "compact"
     # A changed setting is no longer the preset.
     s2 = apply_preset(Settings(), "Medium")
     assert s2.preset == "Medium" and apply_preset(s2, "nope").preset == "Custom"

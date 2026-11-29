@@ -1,10 +1,11 @@
 //! Diagnostics: the run's numbers on the picture (`VICTORY_PANEL=1`; off by
 //! default; F3 shows and hides it while our window has the focus): white
-//! text on a black box in the upper left corner of what is shown, so that a
+//! text on a black box, or (`VICTORY_PANEL_STYLE=compact`) outlined text
+//! without a background, in the upper left corner of what is shown, so that a
 //! screenshot carries them, with what it costs itself on the submitting
 //! thread. Made again twice a second from the counters of
-//! the frame-rate line, memory and textures; a frame itself only copies the
-//! box out of a buffer in the card's memory. Copied onto the swap chain's
+//! the frame-rate line, memory and textures; a frame itself only copies from
+//! a buffer in the card's memory. Copied onto the swap chain's
 //! buffer, behind the title's picture: saved frames and the frame recorder
 //! see the title's own.
 
@@ -34,6 +35,8 @@ const NOTES: u32 = 3;
 const HEAD: u32 = 2 * CELL.1 + 2;
 const RULE: u32 = 5;
 const RIM: u32 = 5;
+const COMPACT_COLUMNS: u32 = 18;
+const COMPACT_ROWS: u32 = 2;
 
 /// The texts are put into one of these in turn: the card reads the others,
 /// at most half a second old.
@@ -42,6 +45,11 @@ const UPLOADS: usize = 4;
 fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL"))
+}
+
+fn compact() -> bool {
+    static COMPACT: OnceLock<bool> = OnceLock::new();
+    *COMPACT.get_or_init(|| std::env::var_os("VICTORY_PANEL_STYLE").is_some_and(|v| v == "compact"))
 }
 
 /// Whether it is shown now.
@@ -129,6 +137,19 @@ const fn dots() -> (u32, u32) {
 /// The box's size in pixels, a dot being `scale` of them each way.
 const fn size(scale: u32) -> (u32, u32) {
     (dots().0 * scale, dots().1 * scale)
+}
+
+const fn compact_dots() -> (u32, u32) {
+    (COMPACT_COLUMNS * CELL.0 + 2 * RIM, COMPACT_ROWS * CELL.1 + 2 * RIM)
+}
+
+fn panel_size(scale: u32, compact: bool) -> (u32, u32) {
+    if compact {
+        let (width, height) = compact_dots();
+        (width * scale, height * scale)
+    } else {
+        size(scale)
+    }
 }
 
 /// Pixels to a dot for a picture that high: a 720-line screenshot of it
@@ -277,6 +298,89 @@ fn painted(rows: &[Row], scale: u32, colours: &[Vec<u8>; 4], pitch: usize) -> Ve
         }
     }
     out
+}
+
+/// A transparent dot is omitted from the copies onto the title's picture.
+fn compact_picture(lines: &[String; 2]) -> (Vec<u8>, Vec<D3D12_BOX>) {
+    let (width, height) = compact_dots();
+    let mut ink = vec![false; (width * height) as usize];
+    for (line, text) in lines.iter().enumerate() {
+        for (i, c) in text.bytes().take(COMPACT_COLUMNS as usize).enumerate() {
+            for (gy, bits) in glyph(c.to_ascii_uppercase()).iter().enumerate() {
+                for gx in 0..GLYPH.0 {
+                    if (bits >> (GLYPH.0 - 1 - gx)) & 1 != 0 {
+                        let x = RIM + i as u32 * CELL.0 + gx;
+                        let y = RIM + line as u32 * CELL.1 + gy as u32;
+                        ink[(y * width + x) as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+    let mut picture = vec![0u8; ink.len()];
+    for y in 1..height - 1 {
+        for x in 1..width - 1 {
+            let at = (y * width + x) as usize;
+            if ink[at] {
+                picture[at] = VALUE + 1;
+            } else if (-1i32..=1).any(|dy| (-1i32..=1).any(|dx| {
+                ink[((y as i32 + dy) as u32 * width + (x as i32 + dx) as u32) as usize]
+            })) {
+                picture[at] = BOX + 1;
+            }
+        }
+    }
+    let mut rectangles: Vec<D3D12_BOX> = Vec::new();
+    for y in 0..height {
+        let mut x = 0;
+        while x < width {
+            if picture[(y * width + x) as usize] == 0 {
+                x += 1;
+                continue;
+            }
+            let left = x;
+            while x < width && picture[(y * width + x) as usize] != 0 {
+                x += 1;
+            }
+            if let Some(rect) = rectangles.iter_mut().rev().find(|r| r.bottom == y && r.left == left && r.right == x) {
+                rect.bottom += 1;
+            } else {
+                rectangles.push(D3D12_BOX { left, top: y, right: x, bottom: y + 1, front: 0, back: 1 });
+            }
+        }
+    }
+    (picture, rectangles)
+}
+
+fn painted_compact(lines: &[String; 2], scale: u32, colours: &[Vec<u8>; 4], pitch: usize) -> (Vec<u8>, Vec<D3D12_BOX>) {
+    let (width, height) = compact_dots();
+    let (picture, mut rectangles) = compact_picture(lines);
+    let bytes = colours[0].len();
+    let mut out = vec![0; pitch * (height * scale) as usize];
+    for y in 0..height {
+        let top = pitch * (y * scale) as usize;
+        for x in 0..width {
+            let dot = picture[(y * width + x) as usize];
+            if dot == 0 {
+                continue;
+            }
+            let colour = &colours[usize::from(dot - 1)];
+            for i in 0..scale {
+                let at = top + (x * scale + i) as usize * bytes;
+                out[at..at + bytes].copy_from_slice(colour);
+            }
+        }
+        for i in 1..scale as usize {
+            out.copy_within(top..top + pitch, top + i * pitch);
+        }
+    }
+    for rect in &mut rectangles {
+        rect.left *= scale;
+        rect.right *= scale;
+        rect.top *= scale;
+        rect.bottom *= scale;
+    }
+    (out, rectangles)
 }
 
 /// The counters read for it. They grow, and go back to 0 with the frame-rate
@@ -500,6 +604,7 @@ struct Buffers {
     fresh: bool,
     /// `card` has already been copied into once and now sits in `COPY_SOURCE`.
     uploaded: bool,
+    rectangles: Vec<D3D12_BOX>,
 }
 
 // SAFETY: free-threaded resources, and memory only written under the presenter's lock.
@@ -507,7 +612,7 @@ unsafe impl Send for Buffers {}
 
 impl Buffers {
     fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
-        let (width, height) = size(scale);
+        let (width, height) = panel_size(scale, compact());
         let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
@@ -532,12 +637,18 @@ impl Buffers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
                 .ok()?;
         }
-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, uploaded: false })
+        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, uploaded: false, rectangles: Vec::new() })
     }
 
-    fn write(&mut self, lines: &[Row]) {
+    fn write(&mut self, lines: &[Row], compact_lines: &[String; 2]) {
         let Some(colours) = colours(self.format) else { return };
-        let picture = painted(lines, self.scale, &colours, self.pitch as usize);
+        let picture = if compact() {
+            let (picture, rectangles) = painted_compact(compact_lines, self.scale, &colours, self.pitch as usize);
+            self.rectangles = rectangles;
+            picture
+        } else {
+            painted(lines, self.scale, &colours, self.pitch as usize)
+        };
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
@@ -555,6 +666,7 @@ pub(super) struct Panel {
     rates: [Rates; 2],
     busy: [u64; 2],
     lines: Vec<Row>,
+    compact_lines: [String; 2],
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
@@ -575,6 +687,7 @@ impl Panel {
             rates: [Rates::default(), Rates::default()],
             busy: [0; 2],
             lines: Vec::new(),
+            compact_lines: [String::new(), String::new()],
             changed: false,
             buffers: None,
             failed: false,
@@ -619,6 +732,7 @@ impl Panel {
         let c = counters.since(self.before, frames);
         self.before = counters;
         let ms = elapsed.as_secs_f64() * 1e3 / frames;
+        self.compact_lines = [format!("FPS {:.1}", 1e3 / ms.max(0.001)), format!("MS {ms:.1}")];
         let rates = [self.rates[0].note(1e3 / ms.max(0.001)), self.rates[1].note(final_fps(c[11], ms))];
         let busy = processors_busy(&mut self.busy);
         self.lines = text(&c, ms, rates, busy, host);
@@ -647,7 +761,7 @@ impl Panel {
         let _ours = crate::replay::record::unrecorded();
         let changed = std::mem::take(&mut self.changed);
         if !self.failed {
-            self.failed = !Self::onto(&mut self.buffers, &self.lines, changed, host, list, back, (width, height), format);
+            self.failed = !Self::onto(&mut self.buffers, &self.lines, &self.compact_lines, changed, host, list, back, (width, height), format);
         }
         #[cfg(feature = "diagnostics")]
         if !self.over_failed
@@ -657,7 +771,7 @@ impl Panel {
             // the lists that use it.
             unsafe { list.list.ResourceBarrier(&[transition(&layer, read, D3D12_RESOURCE_STATE_COPY_DEST)]) };
             self.over_failed =
-                !Self::onto(&mut self.over, &self.lines, std::mem::take(&mut self.over_changed), host, list, &layer, (width, height), DXGI_FORMAT_R8G8B8A8_UNORM);
+                !Self::onto(&mut self.over, &self.lines, &self.compact_lines, std::mem::take(&mut self.over_changed), host, list, &layer, (width, height), DXGI_FORMAT_R8G8B8A8_UNORM);
             // SAFETY: as above.
             unsafe { list.list.ResourceBarrier(&[transition(&layer, D3D12_RESOURCE_STATE_COPY_DEST, read)]) };
             list.keep(&layer);
@@ -670,6 +784,7 @@ impl Panel {
     fn onto(
         buffers: &mut Option<Buffers>,
         lines: &[Row],
+        compact_lines: &[String; 2],
         mut changed: bool,
         host: &Host,
         list: &HostList,
@@ -686,9 +801,9 @@ impl Panel {
         }
         let Some(buffers) = buffers else { return false };
         if changed {
-            buffers.write(lines);
+            buffers.write(lines, compact_lines);
         }
-        let (w, h) = size(scale);
+        let (w, h) = panel_size(scale, compact());
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
@@ -737,7 +852,20 @@ impl Panel {
                 bottom: h.min(height),
                 back: 1,
             };
-            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part));
+            if compact() {
+                for rect in &buffers.rectangles {
+                    let clipped = D3D12_BOX {
+                        right: rect.right.min(width),
+                        bottom: rect.bottom.min(height),
+                        ..*rect
+                    };
+                    if clipped.left < clipped.right && clipped.top < clipped.bottom {
+                        list.CopyTextureRegion(&to, clipped.left, clipped.top, 0, &from, Some(&clipped));
+                    }
+                }
+            } else {
+                list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part));
+            }
         }
         true
     }
@@ -831,6 +959,44 @@ mod tests {
         // Red is red in both byte orders.
         assert_eq!(colours(DXGI_FORMAT_R8G8B8A8_UNORM).unwrap()[3][0], colours(DXGI_FORMAT_B8G8R8A8_UNORM).unwrap()[3][2]);
         assert_eq!((half(1.0), half(0.5), half(0.0)), (0x3C00, 0x3800, 0));
+    }
+
+    #[test]
+    fn compact_copies_only_outlined_text() {
+        let lines = ["FPS 16.7".to_owned(), "MS 60.1".to_owned()];
+        let (width, height) = compact_dots();
+        let (picture, rectangles) = compact_picture(&lines);
+        assert!(picture.contains(&(VALUE + 1)));
+        assert!(picture.contains(&(BOX + 1)));
+        assert_eq!(picture[0], 0);
+        let mut covered = vec![0u8; picture.len()];
+        for rect in &rectangles {
+            assert!(rect.left < rect.right && rect.right <= width);
+            assert!(rect.top < rect.bottom && rect.bottom <= height);
+            for y in rect.top..rect.bottom {
+                for x in rect.left..rect.right {
+                    covered[(y * width + x) as usize] += 1;
+                }
+            }
+        }
+        for (dot, count) in picture.iter().zip(covered) {
+            assert_eq!(count, u8::from(*dot != 0));
+        }
+        for format in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
+            let colours = colours(format).unwrap();
+            let bytes = colours[0].len();
+            let scale = 2;
+            let pitch = (width as usize * scale as usize * bytes).next_multiple_of(256);
+            let (painted, scaled) = painted_compact(&lines, scale, &colours, pitch);
+            for (i, dot) in picture.iter().enumerate().filter(|(_, dot)| **dot != 0) {
+                let x = i % width as usize * scale as usize;
+                let y = i / width as usize * scale as usize;
+                assert_eq!(&painted[y * pitch + x * bytes..][..bytes], &colours[usize::from(*dot - 1)]);
+            }
+            assert_eq!(scaled.len(), rectangles.len());
+            assert!(scaled.iter().zip(&rectangles).all(|(a, b)| a.left == b.left * scale
+                && a.right == b.right * scale && a.top == b.top * scale && a.bottom == b.bottom * scale));
+        }
     }
 
     #[test]

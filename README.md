@@ -121,6 +121,11 @@ second, `linux/hw-log.py`). `linux/ab-report.py` sums up an in-run A/B
 Keyboard stand-in for the pad: W/A/S/D left stick, I/J/K/L right stick, Z and C the
 triggers, Enter A, Backspace B, X and Y, Q and E the shoulders, Esc menu, Tab view; F3
 shows or hides the info panel, F4 saves the next frame (with `VICTORY_CAPTURE`).
+In the launcher's Performance page, **Stats overlay** controls its initial visibility
+and **Overlay style** selects Full or Compact. Compact shows real (rendered) FPS and
+frame time in milliseconds as outlined text without a background; Full is unchanged.
+F3 toggles either style. Outside the launcher, use `VICTORY_PANEL=1` and optionally
+`VICTORY_PANEL_STYLE=compact` (the default style is full).
 
 ## Windows
 
