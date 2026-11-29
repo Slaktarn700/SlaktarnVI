@@ -107,7 +107,9 @@ the file name of its executable. The launcher finds Proton in `linux/proton-patc
 ```
 
 starts the launcher (presets Low, Medium, High, S70, Ultra; the S70 preset is what every
-measurement above used). Without the launcher:
+measurement above used). Its **Prepare** step warms used pipelines with one worker
+process, avoiding concurrent writes to the VKD3D-Proton pipeline cache.
+Without the launcher:
 
 ```bash
 GAME_EXE=<the executable's name> ./linux/s70.sh
