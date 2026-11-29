@@ -107,13 +107,14 @@ the file name of its executable. The launcher finds Proton in `linux/proton-patc
 ```
 
 starts the launcher (presets Low, Medium, High, S70, Ultra; the S70 preset is what every
-measurement above used). Its **Prepare** step warms used pipelines with one worker
-process, avoiding concurrent writes to the VKD3D-Proton pipeline cache.
-Without the launcher:
+measurement above used). Without the launcher:
 
 ```bash
 GAME_EXE=<the executable's name> ./linux/s70.sh
 ```
+
+The launcher's **Prepare** step warms used pipelines with one worker process, avoiding
+concurrent writes to the VKD3D-Proton pipeline cache.
 
 `linux/run-7900.sh` lists the switches it sets and the options for unattended runs (`SECS`,
 `WALK`, `HOLD`, `LOG`). Every run writes a log and `<log>-hw.tsv` (GPU and CPU once a
