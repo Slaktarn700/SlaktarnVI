@@ -75,6 +75,7 @@ FRAME_CAPS = [("30 fps", "33.333"), ("60 fps", "16.667"), ("120 fps", "8.333"), 
 class Settings:
     preset: str = "High"
     resolution: str = "2560x1440"
+    fullscreen: bool = False
     upscaler: str = "fsr"  # "game": the title's own; "fsr": AMD FSR on the host
     fsr_quality: str = "Quality"
     fsr4: bool = True  # FSR 4 (machine learning, RDNA 4) in place of FSR 3.1
@@ -157,6 +158,7 @@ def launch_env(s: Settings) -> dict[str, str]:
         "LOG": str(LOG_FILE),
         "EXE": str(EXE),
         "VICTORY_OUTPUT": s.resolution,
+        "VICTORY_FULLSCREEN": "1" if s.fullscreen else "0",
         "VICTORY_FRAME_INTERVAL_MS": dict(FRAME_CAPS).get(s.frame_cap, "16.667"),
         "VICTORY_AMBIENT": f"{s.ambient:g}",
         "VICTORY_AMBIENT_REFLECT": "1" if s.reflections_hold else "0",
@@ -668,6 +670,8 @@ def run_window() -> int:
             self.resolution = QComboBox()
             self.resolution.addItems(RESOLUTIONS)
             rows.add("Output resolution", "The size the game renders its frame for.", self.resolution)
+            self.fullscreen = Toggle()
+            rows.add("Fullscreen", "Borderless fullscreen on the primary display; applies on the next launch.", self.fullscreen)
             self.frame_cap = QComboBox()
             self.frame_cap.addItems([n for n, _ in FRAME_CAPS])
             rows.add("Frame rate cap", "The pace the game runs its frames at.", self.frame_cap)
@@ -800,7 +804,7 @@ def run_window() -> int:
 
         # Settings <-> widgets.
         def toggles(self) -> list:
-            return [self.fsr4, self.frame_generation, self.reflections_hold, self.ray_tracing, self.safe_mode,
+            return [self.fullscreen, self.fsr4, self.frame_generation, self.reflections_hold, self.ray_tracing, self.safe_mode,
                     self.low_memory, self.stats_overlay, self.skip_intro, self.f4_capture, self.hw_log]
 
         def connect_changes(self) -> None:
@@ -815,6 +819,7 @@ def run_window() -> int:
             s = self.s
             self.loading = True
             self.resolution.setCurrentText(s.resolution)
+            self.fullscreen.setChecked(s.fullscreen)
             self.frame_cap.setCurrentText(s.frame_cap)
             self.ambient.setValue(int(round(s.ambient * 100)))
             self.reflections_hold.setChecked(s.reflections_hold)
@@ -839,6 +844,7 @@ def run_window() -> int:
         def read_settings(self) -> None:
             s = self.s
             s.resolution = self.resolution.currentText()
+            s.fullscreen = self.fullscreen.isChecked()
             s.frame_cap = self.frame_cap.currentText()
             s.ambient = self.ambient.value() / 100
             s.reflections_hold = self.reflections_hold.isChecked()
@@ -1027,6 +1033,8 @@ def selftest() -> int:
     """The presets and settings give the environments the runs were tested with."""
     s = apply_preset(Settings(), "High")
     env = launch_env(s)
+    assert env["VICTORY_FULLSCREEN"] == "0"
+    assert launch_env(Settings(fullscreen=True))["VICTORY_FULLSCREEN"] == "1"
     assert env["VICTORY_OUTPUT"] == "2560x1440" and env["VICTORY_UPSCALER"] == "7", env
     assert env["VICTORY_FFX_SCALE"] == "0.6667" and env["VICTORY_FIDELITYFX_FRAMEGEN"] == "1", env
     assert env["FSR4_UPGRADE"] == "1" and env["VICTORY_FRAME_INTERVAL_MS"] == "16.667", env

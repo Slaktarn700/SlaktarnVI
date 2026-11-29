@@ -246,6 +246,9 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if victory_gpu::fullscreen_window_message(hwnd, message) {
+        return 0;
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -586,6 +589,27 @@ mod tests {
             let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 16);
             assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "after");
             assert!(!wm::GetPropW(hwnd, TITLE_PROC).is_null());
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn fullscreen_message_reaches_the_hooked_title_window() {
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0, w!("STATIC"), w!("fullscreen test"), wm::WS_OVERLAPPEDWINDOW,
+            0, 0, 100, 100, null, null, null, std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        // SAFETY: this test owns the window and dispatches its messages.
+        unsafe {
+            let message = wm::RegisterWindowMessageW(w!("SlaktarnVI.BorderlessFullscreen.1"));
+            assert_ne!(message, 0);
+            assert_ne!(wm::PostMessageW(hwnd, message, 0, 0), 0);
+            let mut msg = wm::MSG::default();
+            assert_ne!(wm::PeekMessageW(&mut msg, hwnd, message, message, wm::PM_REMOVE), 0);
+            wm::DispatchMessageW(&msg);
+            assert_ne!(wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_POPUP, 0);
             wm::DestroyWindow(hwnd);
         }
     }

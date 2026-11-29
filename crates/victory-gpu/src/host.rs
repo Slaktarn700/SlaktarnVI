@@ -8,11 +8,14 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -10983,6 +10986,11 @@ impl Host {
                 .cast::<IDXGISwapChain3>()?;
             let copy = self.new_list()?;
             copy.close();
+            if fullscreen_requested(std::env::var_os("VICTORY_FULLSCREEN").as_deref())
+                && let Err(error) = request_fullscreen(hwnd)
+            {
+                tracing::warn!(%error, "could not request borderless fullscreen; continuing windowed");
+            }
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
@@ -11001,6 +11009,232 @@ impl Host {
                 framegen,
             })
         }
+    }
+}
+
+fn fullscreen_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| value == "1")
+}
+
+fn fullscreen_message() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("SlaktarnVI.BorderlessFullscreen.1")) })
+}
+
+fn request_fullscreen(hwnd: HWND) -> windows::core::Result<()> {
+    let message = fullscreen_message();
+    if message == 0 {
+        return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "could not register fullscreen window message"));
+    }
+    unsafe { PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0))? };
+    tracing::info!("borderless fullscreen requested on the window thread");
+    Ok(())
+}
+
+pub(crate) fn fullscreen_window_message(hwnd: HWND, message: u32) -> bool {
+    if message < 0xc000 || message != fullscreen_message() {
+        return false;
+    }
+    if let Err(error) = borderless_fullscreen(hwnd) {
+        tracing::warn!(%error, "borderless fullscreen failed; continuing windowed");
+    }
+    true
+}
+
+fn fullscreen_styles(style: u32, ex_style: u32) -> (u32, u32) {
+    (
+        (style & !(WS_OVERLAPPEDWINDOW.0 | WS_CHILD.0)) | WS_POPUP.0,
+        ex_style
+            & !(WS_EX_DLGMODALFRAME.0
+                | WS_EX_WINDOWEDGE.0
+                | WS_EX_CLIENTEDGE.0
+                | WS_EX_STATICEDGE.0),
+    )
+}
+
+fn rect_size(rect: RECT) -> Option<(i32, i32)> {
+    let width = rect.right.checked_sub(rect.left)?;
+    let height = rect.bottom.checked_sub(rect.top)?;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn window_long(
+    hwnd: HWND,
+    index: WINDOW_LONG_PTR_INDEX,
+    value: Option<isize>,
+) -> windows::core::Result<isize> {
+    use windows::Win32::Foundation::{GetLastError, SetLastError, WIN32_ERROR};
+    // SAFETY: hwnd is the selected window; zero is a valid style or previous style.
+    unsafe {
+        SetLastError(WIN32_ERROR(0));
+        let result = match value {
+            Some(value) => SetWindowLongPtrW(hwnd, index, value),
+            None => GetWindowLongPtrW(hwnd, index),
+        };
+        if result == 0 && GetLastError().0 != 0 {
+            Err(windows::core::Error::from_thread())
+        } else {
+            Ok(result)
+        }
+    }
+}
+
+fn borderless_fullscreen(hwnd: HWND) -> windows::core::Result<()> {
+    let apply = || -> windows::core::Result<()> {
+        // SAFETY: the monitor query and window queries write to initialized structures.
+        unsafe {
+            let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            if monitor.0.is_null() {
+                return Err(windows::core::Error::new(
+                    windows::Win32::Foundation::E_FAIL,
+                    "primary monitor not found",
+                ));
+            }
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return Err(windows::core::Error::from_thread());
+            }
+            let bounds = info.rcMonitor;
+            let (width, height) = rect_size(bounds).ok_or_else(|| {
+                windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "invalid primary monitor bounds")
+            })?;
+            let mut original_rect = RECT::default();
+            GetWindowRect(hwnd, &mut original_rect)?;
+            let style = window_long(hwnd, GWL_STYLE, None)?;
+            let ex_style = window_long(hwnd, GWL_EXSTYLE, None)?;
+            let (new_style, new_ex_style) = fullscreen_styles(style as u32, ex_style as u32);
+            window_long(hwnd, GWL_STYLE, Some(new_style as isize))?;
+            let result = (|| {
+                window_long(hwnd, GWL_EXSTYLE, Some(new_ex_style as isize))?;
+                SetWindowPos(
+                    hwnd, None, bounds.left, bounds.top, width, height,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                )?;
+                let mut actual = RECT::default();
+                GetWindowRect(hwnd, &mut actual)?;
+                let actual_style = window_long(hwnd, GWL_STYLE, None)? as u32;
+                let actual_ex_style = window_long(hwnd, GWL_EXSTYLE, None)? as u32;
+                if actual != bounds || fullscreen_styles(actual_style, actual_ex_style) != (actual_style, actual_ex_style) {
+                    return Err(windows::core::Error::new(
+                        windows::Win32::Foundation::E_FAIL,
+                        "window did not retain borderless monitor bounds and styles",
+                    ));
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                let restore_style = window_long(hwnd, GWL_STYLE, Some(style));
+                let restore_ex_style = window_long(hwnd, GWL_EXSTYLE, Some(ex_style));
+                let restore_position = rect_size(original_rect).map(|(w, h)| {
+                    SetWindowPos(
+                        hwnd, None, original_rect.left, original_rect.top, w, h,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    )
+                });
+                if restore_style.is_err() || restore_ex_style.is_err() || !matches!(restore_position, Some(Ok(()))) {
+                    tracing::warn!(
+                        ?restore_style, ?restore_ex_style, ?restore_position,
+                        "could not fully restore window after fullscreen failure"
+                    );
+                }
+                return Err(error);
+            }
+            tracing::info!(left = bounds.left, top = bounds.top, width, height, "presenting borderless on primary monitor");
+            Ok(())
+        }
+    };
+    apply()
+}
+
+#[cfg(test)]
+mod fullscreen_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn fullscreen_request_does_not_wait_for_window_thread() {
+        let (window_tx, window_rx) = std::sync::mpsc::channel();
+        let (start_tx, start_rx) = std::sync::mpsc::channel();
+        let (applied_tx, applied_rx) = std::sync::mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0), w!("STATIC"), w!("test"),
+                    WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, None, None, None, None,
+                )
+            }.unwrap();
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, window_proc as *const () as isize) };
+            window_tx.send(hwnd.0 as usize).unwrap();
+            start_rx.recv().unwrap();
+            let mut message = MSG::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    unsafe { DispatchMessageW(&message) };
+                }
+                if window_long(hwnd, GWL_STYLE, None).unwrap() as u32 & WS_POPUP.0 != 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let applied = window_long(hwnd, GWL_STYLE, None).unwrap() as u32 & WS_POPUP.0 != 0;
+            applied_tx.send(applied).unwrap();
+            unsafe { DestroyWindow(hwnd) }.unwrap();
+        });
+        let hwnd = window_rx.recv().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = request_fullscreen(HWND(hwnd as *mut _));
+            done_tx.send(result.map_err(|e| e.to_string())).unwrap();
+        });
+        let result = done_rx.recv_timeout(std::time::Duration::from_secs(1));
+        start_tx.send(()).unwrap();
+        assert!(applied_rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap());
+        worker.join().unwrap();
+        owner.join().unwrap();
+        assert!(result.unwrap().is_ok(), "fullscreen request waits for the window's thread");
+    }
+
+    #[test]
+    fn only_one_enables_fullscreen() {
+        assert!(fullscreen_requested(Some(OsStr::new("1"))));
+        for value in [
+            None,
+            Some(OsStr::new("0")),
+            Some(OsStr::new("")),
+            Some(OsStr::new("true")),
+        ] {
+            assert!(!fullscreen_requested(value));
+        }
+    }
+
+    #[test]
+    fn popup_removes_decorations_and_keeps_visibility() {
+        let (style, ex_style) = fullscreen_styles(
+            (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0,
+            (WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE | WS_EX_TOPMOST).0,
+        );
+        assert_eq!(style & WS_OVERLAPPEDWINDOW.0, 0);
+        assert_ne!(style & WS_POPUP.0, 0);
+        assert_ne!(style & WS_VISIBLE.0, 0);
+        assert_eq!(ex_style & (WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE).0, 0);
+        assert_ne!(ex_style & WS_EX_TOPMOST.0, 0);
+    }
+
+    #[test]
+    fn bounds_must_be_positive_and_not_overflow() {
+        assert_eq!(
+            rect_size(RECT { left: -100, top: 20, right: 1820, bottom: 1100 }),
+            Some((1920, 1080))
+        );
+        assert_eq!(rect_size(RECT { left: 0, top: 0, right: 0, bottom: 10 }), None);
+        assert_eq!(
+            rect_size(RECT { left: i32::MIN, top: 0, right: i32::MAX, bottom: 1 }),
+            None
+        );
     }
 }
 
@@ -11552,6 +11786,9 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if fullscreen_window_message(hwnd, message) {
+        return LRESULT(0);
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
