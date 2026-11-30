@@ -108,8 +108,9 @@ the file name of its executable. The launcher finds Proton in `linux/proton-patc
 
 starts the launcher (presets Low, Medium, High, S70, Ultra; the S70 preset is what every
 measurement above used). Graphics > **Fullscreen** requests borderless fullscreen on the
-primary display at the next launch, independently of the output resolution. The log records
-when the window change succeeds or fails. Without the launcher:
+primary display at the next launch, independently of the output resolution. If the output
+resolution has a different aspect ratio, the picture is stretched to fill. The log records
+whether the window applied the change or failed to answer. Without the launcher:
 
 ```bash
 GAME_EXE=<the executable's name> ./linux/s70.sh

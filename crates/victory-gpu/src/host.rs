@@ -5,7 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -10989,7 +10989,10 @@ impl Host {
             if fullscreen_requested(std::env::var_os("VICTORY_FULLSCREEN").as_deref())
                 && let Err(error) = request_fullscreen(hwnd)
             {
-                tracing::warn!(%error, "could not request borderless fullscreen; continuing windowed");
+                tracing::warn!(
+                    %error,
+                    "could not request borderless fullscreen; continuing windowed"
+                );
             }
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
@@ -11016,29 +11019,87 @@ fn fullscreen_requested(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|value| value == "1")
 }
 
+const FULLSCREEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+type FullscreenResponse = std::sync::mpsc::Sender<()>;
+type FullscreenPending = std::collections::HashMap<usize, (usize, FullscreenResponse)>;
+
+fn fullscreen_pending() -> &'static Mutex<FullscreenPending> {
+    static PENDING: OnceLock<Mutex<FullscreenPending>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(FullscreenPending::new()))
+}
+
 fn fullscreen_message() -> u32 {
     static MESSAGE: OnceLock<u32> = OnceLock::new();
-    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("SlaktarnVI.BorderlessFullscreen.1")) })
+    *MESSAGE
+        .get_or_init(|| unsafe { RegisterWindowMessageW(w!("SlaktarnVI.BorderlessFullscreen.1")) })
 }
 
 fn request_fullscreen(hwnd: HWND) -> windows::core::Result<()> {
+    request_fullscreen_with_timeout(hwnd, FULLSCREEN_TIMEOUT)
+}
+
+fn request_fullscreen_with_timeout(hwnd: HWND, timeout: std::time::Duration) -> windows::core::Result<()> {
     let message = fullscreen_message();
     if message == 0 {
-        return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "could not register fullscreen window message"));
+        return Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            "could not register fullscreen window message",
+        ));
     }
-    unsafe { PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0))? };
-    tracing::info!("borderless fullscreen requested on the window thread");
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    let token = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "fullscreen request IDs exhausted"))?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    fullscreen_pending().lock().unwrap_or_else(|e| e.into_inner())
+        .insert(token, (hwnd.0 as usize, sender));
+    if let Err(error) = std::thread::Builder::new().name("fullscreen-watch".into()).spawn(move || {
+        match receiver.recv_timeout(timeout) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if fullscreen_pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&token).is_some() {
+                    tracing::warn!("borderless fullscreen request was not acknowledged; continuing windowed");
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+        }
+    }) {
+        fullscreen_pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&token);
+        return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error.to_string()));
+    }
+    // SAFETY: the message carries only a request ID, not a pointer.
+    if let Err(error) = unsafe { PostMessageW(Some(hwnd), message, WPARAM(token), LPARAM(0)) } {
+        fullscreen_pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&token);
+        return Err(error);
+    }
     Ok(())
 }
 
-pub(crate) fn fullscreen_window_message(hwnd: HWND, message: u32) -> bool {
-    if message < 0xc000 || message != fullscreen_message() {
+pub(crate) fn fullscreen_window_message(hwnd: HWND, message: u32, token: usize) -> bool {
+    handle_fullscreen_window_message(
+        hwnd, message, token,
+        fullscreen_requested(std::env::var_os("VICTORY_FULLSCREEN").as_deref()),
+    )
+}
+
+fn handle_fullscreen_window_message(hwnd: HWND, message: u32, token: usize, enabled: bool) -> bool {
+    if !enabled || message < 0xc000 || message != fullscreen_message() {
         return false;
     }
-    if let Err(error) = borderless_fullscreen(hwnd) {
-        tracing::warn!(%error, "borderless fullscreen failed; continuing windowed");
+    let sender = {
+        let mut pending = fullscreen_pending().lock().unwrap_or_else(|e| e.into_inner());
+        if !pending.get(&token).is_some_and(|(window, _)| *window == hwnd.0 as usize) {
+            return false;
+        }
+        pending.remove(&token).map(|(_, sender)| sender)
+    };
+    if let Some(sender) = sender {
+        let _ = sender.send(());
+        if let Err(error) = borderless_fullscreen(hwnd) {
+            tracing::warn!(%error, "borderless fullscreen failed; continuing windowed");
+        }
+        return true;
     }
-    true
+    false
 }
 
 fn fullscreen_styles(style: u32, ex_style: u32) -> (u32, u32) {
@@ -11154,11 +11215,20 @@ mod fullscreen_tests {
     use super::*;
     use std::ffi::OsStr;
 
+    static REQUEST_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
-    fn fullscreen_request_does_not_wait_for_window_thread() {
+    fn fullscreen_request_does_not_block_the_window_thread() {
+        let _test = REQUEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (window_tx, window_rx) = std::sync::mpsc::channel();
         let (start_tx, start_rx) = std::sync::mpsc::channel();
         let (applied_tx, applied_rx) = std::sync::mpsc::channel();
+        extern "system" fn test_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            if handle_fullscreen_window_message(hwnd, message, wparam.0, true) {
+                return LRESULT(1);
+            }
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
         let owner = std::thread::spawn(move || {
             let hwnd = unsafe {
                 CreateWindowExW(
@@ -11166,13 +11236,17 @@ mod fullscreen_tests {
                     WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, None, None, None, None,
                 )
             }.unwrap();
-            unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, window_proc as *const () as isize) };
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, test_proc as *const () as isize) };
             window_tx.send(hwnd.0 as usize).unwrap();
             start_rx.recv().unwrap();
             let mut message = MSG::default();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while std::time::Instant::now() < deadline {
                 if unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+                    if message.message == fullscreen_message() {
+                        assert!(!handle_fullscreen_window_message(hwnd, message.message, message.wParam.0, false));
+                        assert!(!handle_fullscreen_window_message(HWND::default(), message.message, message.wParam.0, true));
+                    }
                     unsafe { DispatchMessageW(&message) };
                 }
                 if window_long(hwnd, GWL_STYLE, None).unwrap() as u32 & WS_POPUP.0 != 0 {
@@ -11195,7 +11269,83 @@ mod fullscreen_tests {
         assert!(applied_rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap());
         worker.join().unwrap();
         owner.join().unwrap();
-        assert!(result.unwrap().is_ok(), "fullscreen request waits for the window's thread");
+        assert!(result.unwrap().is_ok(), "request must return while the window thread is blocked");
+    }
+
+    #[test]
+    fn fullscreen_request_expires_if_the_window_thread_does_not_answer() {
+        let _test = REQUEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (window_tx, window_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (applied_tx, applied_rx) = std::sync::mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0), w!("STATIC"), w!("test"),
+                    WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, None, None, None, None,
+                )
+            }.unwrap();
+            window_tx.send(hwnd.0 as usize).unwrap();
+            release_rx.recv().unwrap();
+            let mut message = MSG::default();
+            assert!(unsafe { PeekMessageW(&mut message, Some(hwnd), fullscreen_message(), fullscreen_message(), PM_REMOVE) }.as_bool());
+            applied_tx.send(handle_fullscreen_window_message(hwnd, message.message, message.wParam.0, true)).unwrap();
+            unsafe { DestroyWindow(hwnd) }.unwrap();
+        });
+        let hwnd = window_rx.recv().unwrap();
+        request_fullscreen_with_timeout(HWND(hwnd as *mut _), std::time::Duration::from_millis(50)).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !fullscreen_pending().lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        release_tx.send(()).unwrap();
+        let applied = applied_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        owner.join().unwrap();
+        assert!(!applied, "an expired request must not change the window");
+    }
+
+    #[test]
+    fn fullscreen_message_is_ignored_without_an_enabled_request() {
+        let _test = REQUEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!fullscreen_window_message(
+            HWND::default(),
+            fullscreen_message(),
+            0
+        ));
+    }
+
+    #[test]
+    fn window_proc_honors_fullscreen_environment() {
+        const CHILD: &str = "VICTORY_FULLSCREEN_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let enabled = fullscreen_requested(std::env::var_os("VICTORY_FULLSCREEN").as_deref());
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0), w!("STATIC"), w!("test"),
+                    WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, None, None, None, None,
+                )
+            }.unwrap();
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, window_proc as *const () as isize) };
+            request_fullscreen(hwnd).unwrap();
+            let mut message = MSG::default();
+            assert!(unsafe { PeekMessageW(&mut message, Some(hwnd), fullscreen_message(), fullscreen_message(), PM_REMOVE) }.as_bool());
+            unsafe { DispatchMessageW(&message) };
+            let popup = window_long(hwnd, GWL_STYLE, None).unwrap() as u32 & WS_POPUP.0 != 0;
+            unsafe { DestroyWindow(hwnd) }.unwrap();
+            assert_eq!(popup, enabled);
+            return;
+        }
+        for value in ["0", "1"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "host::fullscreen_tests::window_proc_honors_fullscreen_environment"])
+                .env(CHILD, "1")
+                .env("VICTORY_FULLSCREEN", value)
+                .status()
+                .unwrap();
+            assert!(status.success(), "fullscreen={value}: {status}");
+        }
     }
 
     #[test]
@@ -11786,8 +11936,8 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if fullscreen_window_message(hwnd, message) {
-        return LRESULT(0);
+    if fullscreen_window_message(hwnd, message, wparam.0) {
+        return LRESULT(1);
     }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }

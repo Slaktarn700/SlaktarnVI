@@ -671,7 +671,9 @@ def run_window() -> int:
             self.resolution.addItems(RESOLUTIONS)
             rows.add("Output resolution", "The size the game renders its frame for.", self.resolution)
             self.fullscreen = Toggle()
-            rows.add("Fullscreen", "Borderless fullscreen on the primary display; applies on the next launch.", self.fullscreen)
+            rows.add("Fullscreen", "Borderless fullscreen on the primary display; applies on the next launch. "
+                     "If the output resolution has a different shape, the picture is stretched to fill.",
+                     self.fullscreen)
             self.frame_cap = QComboBox()
             self.frame_cap.addItems([n for n, _ in FRAME_CAPS])
             rows.add("Frame rate cap", "The pace the game runs its frames at.", self.frame_cap)
