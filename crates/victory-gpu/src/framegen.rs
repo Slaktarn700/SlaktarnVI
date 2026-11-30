@@ -1053,27 +1053,41 @@ impl Presentation {
     /// compute-readable. One texture does: generation runs in the Present
     /// on the presenter's queue (`allow_async` off), before the next
     /// present's copy into it.
-    pub(crate) fn keep_hudless(&mut self, device: &ID3D12Device, list: &HostList, back: &ID3D12Resource, size: [u32; 2]) {
+    pub(crate) fn keep_hudless(
+        &mut self,
+        device: &ID3D12Device,
+        list: &HostList,
+        back: &ID3D12Resource,
+        back_state: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES,
+        size: [u32; 2],
+    ) {
         use crate::host::transition;
+        let moved = back_state != D3D12_RESOURCE_STATE_COPY_SOURCE;
         self.hudless_kept = false;
         let reuse = self.hudless.as_ref().is_some_and(|(_, s)| *s == size);
         if !reuse {
             self.hudless = hudless_texture(device, size).map(|t| (t, size));
         }
         let Some((texture, _)) = &self.hudless else { return };
-        let mut before = vec![transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)];
+        let mut before = Vec::with_capacity(2);
+        if moved {
+            before.push(transition(back, back_state, D3D12_RESOURCE_STATE_COPY_SOURCE));
+        }
         if reuse {
             before.push(transition(texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST));
         }
         // SAFETY: an open list; both resources live (the texture is kept by
         // the list and by `self`), of one size and format.
         unsafe {
-            list.list.ResourceBarrier(&before);
+            if !before.is_empty() {
+                list.list.ResourceBarrier(&before);
+            }
             list.list.CopyResource(texture, back);
-            list.list.ResourceBarrier(&[
-                transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
-                transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-            ]);
+            let mut after = vec![transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)];
+            if moved {
+                after.push(transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, back_state));
+            }
+            list.list.ResourceBarrier(&after);
         }
         list.keep(texture);
         self.hudless_kept = true;

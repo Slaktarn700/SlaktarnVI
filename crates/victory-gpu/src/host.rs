@@ -11525,9 +11525,18 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
-            // Frame generation's HUD-less colour: the frame before the panel.
+            // Frame generation's HUD-less colour: the frame before the panel, or,
+            // with the title's UI plane composed over it, the base plane alone
+            // (else the HUD is interpolated between frames: the minimap shook;
+            // aVIonts 2ae0f677). `VICTORY_FG_BASE_HUDLESS=0`: as before.
             if let Some(fg) = &mut p.framegen {
-                fg.keep_hudless(&self.device, copy, &back, [width, height]);
+                let base = texture.GetDesc();
+                let base_fits = base.Format == DXGI_FORMAT_R8G8B8A8_UNORM && base.Width == u64::from(width) && base.Height == height;
+                if composed && base_fits && base_hudless() {
+                    fg.keep_hudless(&self.device, copy, texture, state, [width, height]);
+                } else {
+                    fg.keep_hudless(&self.device, copy, &back, D3D12_RESOURCE_STATE_COPY_DEST, [width, height]);
+                }
             }
             p.panel.draw(self, copy, &back, (width, height), format);
             p.guide.draw(self, copy, &back, (width, height), format);
@@ -14028,3 +14037,11 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+/// Whether frame generation's HUD-less colour is the base plane when the
+/// title's UI plane is composed over it (`VICTORY_FG_BASE_HUDLESS`, on by
+/// default; `0`: the composed frame, HUD and all, as before).
+fn base_hudless() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FG_BASE_HUDLESS").is_none_or(|v| v != "0"))
+}
