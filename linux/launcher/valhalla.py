@@ -736,12 +736,14 @@ def run_window() -> int:
                      "Higher: fewer pop-ins, more stutter.", self.pipeline_wait)
             rows = group(v, "While playing")
             self.stats_overlay = Toggle()
-            rows.add("Stats overlay", "Real and final fps and the frame's parts. F3 shows and hides it.",
+            rows.add("Stats overlay", "Rendered FPS (not including generated frames), final FPS and the frame's parts. "
+                     "F3 shows and hides it.",
                      self.stats_overlay)
             self.stats_overlay_style = QComboBox()
             self.stats_overlay_style.addItem("Full", "full")
             self.stats_overlay_style.addItem("Compact", "compact")
-            rows.add("Overlay style", "Compact shows real fps and frame time without a background.",
+            rows.add("Overlay style", "Compact shows rendered FPS (not including generated frames) "
+                     "and frame time without a background.",
                      self.stats_overlay_style)
             self.skip_intro = Toggle()
             rows.add("Skip the intro", "Presses Enter through the opening screens.", self.skip_intro)
