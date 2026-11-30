@@ -479,6 +479,13 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
+/// Whether the flicker fixes are on (`VICTORY_ANTI_FLICKER`, default on; `0`
+/// restores the old behaviour).
+fn anti_flicker() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ANTI_FLICKER").is_none_or(|v| v != "0"))
+}
+
 /// A 1x1 gray texture, in the place of one that is not there yet.
 fn neutral() -> Option<&'static ID3D12Resource> {
     static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
@@ -490,7 +497,11 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             // SAFETY: the buffer's mapping; plain creation and recording,
             // waited for before what it names goes.
             unsafe {
-                std::ptr::write_bytes(data, 0x80, 256);
+                // Opaque with `VICTORY_ANTI_FLICKER` (alpha 0.5 flips alpha-tested foliage in and out).
+                let alpha = if anti_flicker() { 0xFF } else { 0x80 };
+                for at in (0..256).step_by(4) {
+                    std::ptr::copy_nonoverlapping([0x80, 0x80, 0x80, alpha].as_ptr(), data.add(at), 4);
+                }
                 let mut made: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(
@@ -551,6 +562,26 @@ fn neutral() -> Option<&'static ID3D12Resource> {
         .as_ref()
 }
 
+/// Whether DXGI format `fmt` is an integer (UINT/SINT) one.
+fn is_integer_format(fmt: u32) -> bool {
+    matches!(
+        fmt,
+        3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 22 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 47 | 50 | 52 | 57 | 59 | 62 | 64 | 120
+    )
+}
+
+/// The DXGI format a texture view reads in, 0 if unknown.
+fn view_dxgi_format(view: &View) -> u32 {
+    match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            if desc[0] != 0 { desc[0] } else { resource[8] }
+        }
+        View::Shader(_, Some(desc)) if desc[0] != 0 => desc[0],
+        View::Shader(r, _) => crate::resource::view_format(*r as crate::object::This).unwrap_or(0),
+        _ => 0,
+    }
+}
+
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
 /// view is a 2D texture's or an array's; else a null one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
@@ -598,6 +629,12 @@ static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 /// ([`HostHeap::texture_slots_flip`]); on any thread. Not if the heap is at
 /// something else: the next texture pass does.
 pub(crate) fn flip_now() {
+    if anti_flicker() {
+        super::for_each_view_heap(|heap| {
+            heap.texture_slots_flip();
+        });
+        return;
+    }
     let _ = super::with_view_heap(HostHeap::texture_slots_flip);
 }
 
@@ -2816,7 +2853,9 @@ impl HostHeap {
             // Written again since, or made null: that write is in the queue.
             // (A slot shown late is null until now.)
             let view = view_at(f.key as u32, (f.key >> 32) as u32);
-            let there = shown != 0 || f.late.is_some();
+            // A concurrent `unmake_stale`/`mirror` can clear `made[index]`; a
+            // `sharper` flip dropped for that would strand the slot on the placeholder.
+            let there = shown != 0 || f.late.is_some() || anti_flicker();
             let (true, true, Some(view)) = (f.key != 0 && record_key(f.handle) == f.key, there, view) else {
                 FLIPPED[1].fetch_add(1, Relaxed);
                 LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
@@ -5334,6 +5373,18 @@ fn make_shown(
 /// The view `desc` of a host copy whose levels below `levels` the store
 /// filled (`crate::texstore`): from level 0, if it showed from one of them.
 fn show_prefilled(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, levels: u32) {
+    if anti_flicker() && desc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY {
+        // SAFETY: the member its dimension says.
+        let t = unsafe { &mut desc.Anonymous.Texture2DArray };
+        if t.MostDetailedMip != 0 && t.MostDetailedMip <= levels {
+            if t.MipLevels != u32::MAX {
+                t.MipLevels += t.MostDetailedMip;
+            }
+            t.MostDetailedMip = 0;
+            t.ResourceMinLODClamp = 0.0;
+        }
+        return;
+    }
     if desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D {
         return;
     }
@@ -5412,6 +5463,16 @@ impl Kin {
 fn kin(old: &View, new: &View) -> Kin {
     if same_placed_texture(old, new) {
         return Kin::Same;
+    }
+    if anti_flicker() {
+        // An integer view is never kept for a float one, or the reverse (undefined in D3D12).
+        if is_integer_format(view_dxgi_format(old)) != is_integer_format(view_dxgi_format(new)) {
+            return Kin::None;
+        }
+        // Nor is a render target kept across a switch to or from a placed texture.
+        if matches!((old, new), (View::Shader(..), View::Placed(..)) | (View::Placed(..), View::Shader(..))) {
+            return Kin::None;
+        }
     }
     if let (View::Placed(false, a, from), View::Placed(false, b, to)) = (old, new) {
         if a[0] == 1 || b[0] == 1 || from[1] != to[1] {
@@ -6408,8 +6469,29 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(kin(&old, &view(twice, 83, 4, 0x2000_0000)), Kin::Other);
         assert_eq!(kin(&old, &view(texture, 98, 9, 0x2000_0000)), Kin::None);
         assert_eq!(kin(&old, &view(buffer, 98, 1, 0x2000_0000)), Kin::None);
+        if anti_flicker() {
+            assert_eq!(kin(&old, &view(texture, 30, 4, 0x2000_0000)), Kin::None, "UINT for BC7");
+        }
         for (kin, kept) in [(Kin::Same, [true; 3]), (Kin::Moved, [false, true, true]), (Kin::Sized, [false, true, true]), (Kin::Other, [false, false, true]), (Kin::None, [false; 3])] {
             assert_eq!([0, 1, 2].map(|keep| kin.kept(keep)), kept, "{kin:?}");
+        }
+    }
+
+    /// Prefilled levels show from level 0 in an array view too.
+    #[test]
+    fn a_prefilled_array_view_shows_from_level_zero() {
+        let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MostDetailedMip: 2, MipLevels: 3, ArraySize: 4, ..Default::default() },
+            },
+            ..Default::default()
+        };
+        show_prefilled(&mut desc, 3);
+        // SAFETY: the member its dimension says.
+        let t = unsafe { desc.Anonymous.Texture2DArray };
+        if anti_flicker() {
+            assert_eq!((t.MostDetailedMip, t.MipLevels), (0, 5));
         }
     }
 
