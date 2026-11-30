@@ -113,8 +113,10 @@ measurement above used). Without the launcher:
 GAME_EXE=<the executable's name> ./linux/s70.sh
 ```
 
-The launcher's **Prepare** step warms used pipelines with one worker process, avoiding
-concurrent writes to the VKD3D-Proton pipeline cache.
+The launcher's **Prepare** step refreshes used pipelines with one worker process, avoiding
+concurrent writes to the VKD3D-Proton pipeline cache. It includes pipelines marked as made
+by earlier runs, reports per-pipeline timings and the driver-cache size before and after,
+and stops a silent worker after 60 seconds.
 
 `linux/run-7900.sh` lists the switches it sets and the options for unattended runs (`SECS`,
 `WALK`, `HOLD`, `LOG`). Every run writes a log and `<log>-hw.tsv` (GPU and CPU once a

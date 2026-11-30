@@ -961,7 +961,7 @@ def run_window() -> int:
                 return
             self.console_out.clear()
             steps = [["bash", str(BASE / "run-victory.sh"), "shaders", str(self.s.game_path())],
-                     ["bash", str(BASE / "run-victory.sh"), "warm", "--used", "--jobs", "1"]]
+                     ["bash", str(BASE / "run-victory.sh"), "warm", "--used", "--jobs", "1", "--again"]]
             env = dict(os.environ)
             env.update({"VICTORY_EXE": str(EXE), "VICTORY_CACHE_DIR": str(STORE / "victory-data" / "cache-7900"),
                         "VICTORY_PIPELINE_BOOK": "1", "VICTORY_PORT_CBV": "1"})

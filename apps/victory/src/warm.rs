@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -16,7 +16,7 @@ use victory_hle::known_pipelines as known;
 /// and the translations' memory goes with it.
 const AT_ONCE: usize = 40;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
-const LONGEST: Duration = Duration::from_secs(180);
+const LONGEST: Duration = Duration::from_secs(60);
 
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
@@ -24,6 +24,27 @@ const SLOW_MS: f64 = 1000.0;
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
+}
+
+fn cache_size(path: &Path) -> Result<u64> {
+    let mut pending = vec![path.to_owned()];
+    let mut bytes = 0u64;
+    while let Some(dir) = pending.pop() {
+        for entry in
+            std::fs::read_dir(&dir).with_context(|| format!("could not read {}", dir.display()))?
+        {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                bytes = bytes
+                    .checked_add(entry.metadata()?.len())
+                    .context("driver cache size overflow")?;
+            }
+        }
+    }
+    Ok(bytes)
 }
 
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
@@ -45,6 +66,8 @@ fn warm(
     start_worker: impl Fn(&[usize], &std::fs::File) -> Result<Child> + Sync,
 ) -> Result<()> {
     let began = Instant::now();
+    let driver_cache = std::env::var_os("VKD3D_SHADER_CACHE_PATH").map(PathBuf::from);
+    let cache_before = driver_cache.as_deref().map(cache_size).transpose()?;
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(dir);
@@ -139,6 +162,15 @@ fn warm(
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
+    if let (Some(cache), Some(before)) = (driver_cache.as_deref(), cache_before) {
+        let after = cache_size(cache)?;
+        println!(
+            "VKD3D shader cache: {:.2} MiB before, {:.2} MiB after ({:+.2} MiB)",
+            before as f64 / (1 << 20) as f64,
+            after as f64 / (1 << 20) as f64,
+            (after as i128 - before as i128) as f64 / (1 << 20) as f64,
+        );
+    }
     if refused > 0 {
         println!("why: {}", log_file.display());
     }
@@ -218,7 +250,18 @@ fn start_worker(these: &[usize], log: &std::fs::File) -> Result<Child> {
 }
 
 /// On abnormal exit, return the number of reports before the failure and the exit reason.
-fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, String)>> {
+fn child(
+    process: Child,
+    each: impl FnMut(usize, f64, bool),
+) -> Result<Option<(usize, String)>> {
+    child_with_timeout(process, each, LONGEST)
+}
+
+fn child_with_timeout(
+    mut process: Child,
+    mut each: impl FnMut(usize, f64, bool),
+    timeout: Duration,
+) -> Result<Option<(usize, String)>> {
     let Some(out) = process.stdout.take() else {
         let _ = process.kill();
         process.wait().context("warm worker stdout unavailable, failed to reap worker")?;
@@ -231,8 +274,8 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
     std::thread::scope(|s| {
         s.spawn(|| {
             while !over.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(500));
-                if lock(&heard).elapsed() > LONGEST {
+                std::thread::sleep(Duration::from_millis(500).min(timeout));
+                if lock(&heard).elapsed() > timeout {
                     hung.store(true, Ordering::Relaxed);
                     let _ = lock(&process).kill();
                     return;
@@ -258,7 +301,7 @@ fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<O
         return Ok(None);
     }
     let why = if hung.load(Ordering::Relaxed) {
-        format!("hung for {} s", LONGEST.as_secs())
+        format!("hung for {:.1} s", timeout.as_secs_f64())
     } else {
         status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
     };
@@ -341,7 +384,23 @@ mod tests {
         }
         let records = std::fs::read_to_string(dir.join("warm-done.txt"))?;
         assert_eq!(records.lines().filter(|l| l.starts_with("fp made ")).count(), 2);
-        warm(dir, "fp", Some(1), None, false, true, |_, _| panic!("both used pipelines were made"))
+        warm(dir, "fp", Some(1), None, false, true, |_, _| {
+            panic!("both used pipelines were made")
+        })?;
+        let retried = Mutex::new(Vec::new());
+        warm(dir, "fp", Some(1), None, true, true, |batch, _log| {
+            lock(&retried).extend_from_slice(batch);
+            let script = batch
+                .iter()
+                .map(|n| format!("echo made {n} 1 1"))
+                .collect::<Vec<_>>()
+                .join("&");
+            fake_child(&script, Stdio::piped())
+        })?;
+        let mut retried = lock(&retried);
+        retried.sort_unstable();
+        assert_eq!(*retried, [0, 1]);
+        Ok(())
     }
 
     #[test]
@@ -380,6 +439,26 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("stdout"));
+    }
+
+    #[test]
+    fn silent_worker_is_killed_after_the_timeout() -> Result<()> {
+        let process = fake_child("for /l %i in (1,1,100000000) do @rem", Stdio::piped())?;
+        let began = Instant::now();
+        let outcome = child_with_timeout(process, |_, _, _| {}, Duration::from_millis(100))?;
+        assert!(began.elapsed() < Duration::from_secs(3));
+        assert_eq!(outcome.map(|(_, reason)| reason), Some("hung for 0.1 s".to_owned()));
+        Ok(())
+    }
+
+    #[test]
+    fn driver_cache_size_counts_files_but_not_directories() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        std::fs::create_dir(tmp.path().join("nested"))?;
+        std::fs::write(tmp.path().join("one"), [0u8; 3])?;
+        std::fs::write(tmp.path().join("nested").join("two"), [0u8; 7])?;
+        assert_eq!(cache_size(tmp.path())?, 10);
+        Ok(())
     }
 
     #[test]
