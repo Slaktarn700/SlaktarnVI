@@ -285,6 +285,55 @@ pub const PICKER: Site = Site {
     ],
 };
 
+/// `VICTORY_UI_LEGACY=1` (on 2560x1440 and other non-4K outputs): the title's
+/// UI is laid out for 3840x2160 and scaled onto the output, as Series S's
+/// preset does. Series X's preset has the legacy UI flag at 0 and no legacy
+/// size, so with a 1440p output the HUD and menus are laid out on a 2560x1440
+/// stage with their 4K-sized content: 1.5 times too large ("zoomed in").
+pub fn asked_legacy_ui() -> bool {
+    std::env::var("VICTORY_UI_LEGACY").is_ok_and(|v| v.trim() == "1")
+}
+
+/// The settings collection's copy, +0x1d70b98: its last store of the video
+/// block and the `vzeroupper` after it (11 bytes; the stock bytes are kept as
+/// their BLAKE3 hash only, as in the DexNom/VIctory fork this comes from). The
+/// legacy UI flag is at `[rsi+0x638]`, the legacy UI size at
+/// `[rsi+0x63c]`/`[rsi+0x640]`.
+pub const SETTINGS_COPY_AT: usize = 0x1d70b98;
+pub const SETTINGS_COPY_LEN: usize = 11;
+pub const SETTINGS_COPY_HASH: &str = "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038";
+/// Free `int3` padding between two functions, for [`settings_cave_code`].
+pub const SETTINGS_CAVE: Site = Site { at: 0x55ff285, what: "settings cave", bytes: &[0xcc; 59] };
+/// The UI memory pool's size, `mov ecx, 0x4000000` (Series X). With the legacy
+/// flag the UI setup also makes two 3840x2160 surfaces: 0x5E00000 holds them
+/// and the two 2560x1440 targets.
+pub const UI_POOL: Site = Site { at: 0x247ad4a, what: "UI memory pool size", bytes: &[0xb9, 0, 0, 0, 4] };
+pub const UI_POOL_LEGACY: [u8; 5] = [0xb9, 0, 0, 0xe0, 0x05];
+
+/// `jmp cave` and NOPs over the copy's store.
+pub fn settings_copy_code() -> Vec<u8> {
+    let mut c = vec![0x90; SETTINGS_COPY_LEN];
+    c[0] = 0xe9;
+    c[1..5].copy_from_slice(&rel(SETTINGS_CAVE.at, SETTINGS_COPY_AT + 5));
+    c
+}
+
+/// The cave: the copy's store, then legacy flag 1 and legacy size 3840x2160,
+/// the `vzeroupper`, and a jump back after the patched site.
+pub fn settings_cave_code() -> Vec<u8> {
+    let mut c = vec![0xc5, 0xfe, 0x7f, 0x86, 0x38, 0x06, 0, 0]; // vmovdqu [rsi+638h], ymm0
+    c.extend([0xc6, 0x86, 0x38, 0x06, 0, 0, 0x01]); // mov byte [rsi+638h], 1
+    c.extend([0x48, 0xb8]); // mov rax, 3840 | 2160 << 32
+    c.extend((3840u64 | 2160u64 << 32).to_le_bytes());
+    c.extend([0x48, 0x89, 0x86, 0x3c, 0x06, 0, 0]); // mov [rsi+63ch], rax
+    c.extend([0xc5, 0xf8, 0x77]); // vzeroupper
+    c.push(0xe9);
+    let next = SETTINGS_CAVE.at + c.len() + 4;
+    c.extend(rel(SETTINGS_COPY_AT + SETTINGS_COPY_LEN, next));
+    c.resize(SETTINGS_CAVE.bytes.len(), 0xcc);
+    c
+}
+
 /// `rel32` from the end of an instruction at image offset `next` to `to`.
 fn rel(to: usize, next: usize) -> [u8; 4] {
     ((to as i64 - next as i64) as i32).to_le_bytes()
@@ -387,6 +436,25 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
     Patched::Done
 }
 
+/// The settings copy as a [`Site`] if its bytes in the image are the stock
+/// ones (by hash).
+///
+/// # Safety
+/// The image of `size` bytes at `base` is mapped.
+#[cfg(windows)]
+unsafe fn settings_copy_site(base: usize, size: usize) -> Option<&'static Site> {
+    if SETTINGS_COPY_AT.checked_add(SETTINGS_COPY_LEN)? > size {
+        return None;
+    }
+    // SAFETY: inside the mapped image (checked above).
+    let there = unsafe { std::slice::from_raw_parts((base + SETTINGS_COPY_AT) as *const u8, SETTINGS_COPY_LEN) };
+    if blake3::hash(there).to_hex().as_str() != SETTINGS_COPY_HASH {
+        return None;
+    }
+    let bytes: &'static [u8] = Box::leak(there.to_vec().into_boxed_slice());
+    Some(Box::leak(Box::new(Site { at: SETTINGS_COPY_AT, what: "settings copy (legacy UI flag and size)", bytes })))
+}
+
 /// Applies what the switches ask for; a line each in the log and on
 /// standard output. `host_ffx`: the host's upscaler serves the title's.
 ///
@@ -401,6 +469,18 @@ pub unsafe fn apply_asked(base: usize, size: usize, host_ffx: bool) {
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
         if (w, h) != (3840, 2160) {
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+        }
+    }
+    if asked_legacy_ui() {
+        asked.push((&UI_POOL, UI_POOL_LEGACY.to_vec(), "0x5e00000".into()));
+        asked.push((&SETTINGS_CAVE, settings_cave_code(), "legacy UI 3840x2160".into()));
+        // SAFETY: the caller's promise.
+        match unsafe { settings_copy_site(base, size) } {
+            Some(site) => asked.push((site, settings_copy_code(), "jumps to the cave".into())),
+            None => tracing::warn!("resolution: the settings copy is not the stock one; legacy UI not applied"),
+        }
+        if asked_output().is_none_or(|size| size == (3840, 2160)) {
+            asked.push((&POOL_CHECK, pool_check_code(), "legacy UI".into()));
         }
     }
     if let Some(s) = asked_render_scale() {
@@ -600,6 +680,18 @@ mod tests {
         assert_eq!(c[48], 0xeb);
         assert_eq!(50 + c[49] as usize, 61, "jmp lands at the end");
         assert!(c[50..].iter().all(|&x| x == 0xcc));
+    }
+
+    #[test]
+    fn the_legacy_ui_cave_returns_after_the_copy() {
+        let cave = settings_cave_code();
+        assert_eq!(cave.len(), SETTINGS_CAVE.bytes.len());
+        let jmp = cave.iter().rposition(|&b| b == 0xe9).unwrap();
+        let back = i32::from_le_bytes(cave[jmp + 1..jmp + 5].try_into().unwrap());
+        assert_eq!((SETTINGS_CAVE.at + jmp + 5).wrapping_add_signed(back as isize), SETTINGS_COPY_AT + SETTINGS_COPY_LEN);
+        let copy = settings_copy_code();
+        let to = i32::from_le_bytes(copy[1..5].try_into().unwrap());
+        assert_eq!((SETTINGS_COPY_AT + 5).wrapping_add_signed(to as isize), SETTINGS_CAVE.at);
     }
 
     #[test]
