@@ -118,7 +118,8 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     CONTINUE_EXECUTION
 }
 
-fn install() {
+/// Installs the handler (it allocates): called ahead of the first walk.
+pub(crate) fn install() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler only reads the exception and writes its context.
     ONCE.call_once(|| unsafe {

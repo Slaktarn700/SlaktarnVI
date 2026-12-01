@@ -64,7 +64,22 @@ pub(crate) fn take_staging_deferred() -> bool {
 }
 
 pub(crate) fn upload_refused() -> bool {
-    crate::host::coarse_ms() < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
+    crate::host::coarse_ms() < retry_upload_at()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: what the host refused the tests beside this one is not this
+    /// thread's.
+    pub(crate) static NEVER_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn retry_upload_at() -> u64 {
+    #[cfg(test)]
+    if NEVER_REFUSED.get() {
+        return 0;
+    }
+    RETRY_UPLOAD_AT.load(Ordering::Relaxed)
 }
 
 fn sample_commit(now: u64) -> u64 {
@@ -98,7 +113,7 @@ fn has_growth_reserve(commit: u64, bake: bool) -> bool {
 /// still letting bindless textures and one-shot material bakes upload.
 pub(crate) fn admit_texture_pass(bake: bool) -> bool {
     let now = crate::host::coarse_ms();
-    if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
+    if now < retry_upload_at() {
         return false;
     }
     if !on() {
@@ -115,7 +130,7 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
         return true;
     }
     let now = crate::host::coarse_ms();
-    if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
+    if now < retry_upload_at() {
         return false;
     }
     has_growth_reserve(sample_commit(now), bake)
@@ -183,7 +198,7 @@ pub(crate) fn critical_commit() -> bool {
         return false;
     }
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    now < retry_upload_at() || sample_commit(now) < 1536 * MIB
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The

@@ -1,0 +1,229 @@
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 3efac71..69e8956 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -488,6 +488,42 @@ static void kernel_writewatch_register_range( struct file_view *view, void *base
+         ERR( "ioctl( UFFDIO_WRITEPROTECT ) failed, %s.\n", strerror(errno) );
+ }
+ 
++/* A mapped view's write watch, asked for by committing it with MEM_WRITE_WATCH
++ * (a Wine extension: Windows has write watches for allocated memory only).
++ * Only with kernel write watches: the kernel notes writes without faults. */
++static NTSTATUS kernel_writewatch_register_view( struct file_view *view )
++{
++    struct uffdio_register uffdio_register;
++    struct uffdio_writeprotect wp;
++    char *base = view->base;
++    size_t size = ROUND_SIZE( view->base, view->size, host_page_mask );
++
++    if (!use_kernel_writewatch) return STATUS_NOT_SUPPORTED;
++    if (view->protect & VPROT_WRITEWATCH) return STATUS_SUCCESS;
++
++    madvise( base, size, MADV_NOHUGEPAGE );
++    uffdio_register.range.start = (UINT_PTR)base;
++    uffdio_register.range.len = size;
++    uffdio_register.mode = UFFDIO_REGISTER_MODE_WP;
++    if (ioctl( uffd_fd, UFFDIO_REGISTER, &uffdio_register ) == -1)
++    {
++        WARN( "ioctl( UFFDIO_REGISTER ) failed for view %p, %s.\n", base, strerror(errno) );
++        return STATUS_NOT_SUPPORTED;
++    }
++    if (!(uffdio_register.ioctls & UFFDIO_WRITEPROTECT)) goto failed;
++    wp.range.start = (UINT_PTR)base;
++    wp.range.len = size;
++    wp.mode = UFFDIO_WRITEPROTECT_MODE_WP;
++    if (ioctl( uffd_fd, UFFDIO_WRITEPROTECT, &wp ) == -1) goto failed;
++    view->protect |= VPROT_WRITEWATCH;
++    return STATUS_SUCCESS;
++
++failed:
++    WARN( "no write protection for view %p, %s.\n", base, strerror(errno) );
++    ioctl( uffd_fd, UFFDIO_UNREGISTER, &uffdio_register.range );
++    return STATUS_NOT_SUPPORTED;
++}
++
+ static void kernel_get_write_watches( void *base, SIZE_T size, void **buffer, ULONG_PTR *count, BOOL reset )
+ {
+     struct pm_scan_arg arg = { 0 };
+@@ -551,6 +587,11 @@ static void kernel_writewatch_init(void)
+ {
+ }
+ 
++static NTSTATUS kernel_writewatch_register_view( struct file_view *view )
++{
++    return STATUS_NOT_SUPPORTED;
++}
++
+ static void kernel_writewatch_reset( void *start, SIZE_T len )
+ {
+ }
+@@ -1683,7 +1724,17 @@ static struct file_view *find_view( const void *addr, size_t size )
+ static inline BOOL is_write_watch_range( const void *addr, size_t size )
+ {
+     struct file_view *view = find_view( addr, size );
+-    return view && (view->protect & VPROT_WRITEWATCH);
++    const char *at, *end;
++
++    if (view) return (view->protect & VPROT_WRITEWATCH) != 0;
++    /* With kernel write watches, a range over views that follow each other,
++     * all write-watched (mapped views of one page each, say). */
++    if (!use_kernel_writewatch || !size) return FALSE;
++    for (at = addr, end = (const char *)addr + size; at < end; at = (const char *)view->base + view->size)
++    {
++        if (!(view = find_view( at, 0 )) || !(view->protect & VPROT_WRITEWATCH)) return FALSE;
++    }
++    return TRUE;
+ }
+ 
+ 
+@@ -1709,6 +1760,69 @@ static struct file_view *find_view_range( const void *addr, size_t size )
+ }
+ 
+ 
++/* The first view overlapping [addr, addr + size), in address order. */
++static struct file_view *first_view_in( const char *addr, size_t size )
++{
++    struct file_view *view = find_view_range( addr, size );
++    struct rb_entry *prev;
++
++    if (!view) return NULL;
++    while ((prev = rb_prev( &view->entry )))
++    {
++        struct file_view *before = RB_ENTRY_VALUE( prev, struct file_view, entry );
++        if ((const char *)before->base + before->size <= addr) break;
++        view = before;
++    }
++    return view;
++}
++
++static struct file_view *view_after( struct file_view *view )
++{
++    struct rb_entry *next = rb_next( &view->entry );
++    return next ? RB_ENTRY_VALUE( next, struct file_view, entry ) : NULL;
++}
++
++/* With kernel write watches: whether [addr, addr + size) holds write-watched
++ * views and else only free memory and free placeholders, which nothing can
++ * write (title memory with holes, say). */
++static BOOL is_watched_range_with_holes( const void *addr, size_t size )
++{
++    const char *end = (const char *)addr + size;
++    struct file_view *view;
++    BOOL any = FALSE;
++
++    if (!use_kernel_writewatch || !size) return FALSE;
++    for (view = first_view_in( addr, size ); view && (const char *)view->base < end; view = view_after( view ))
++    {
++        if (view->protect & VPROT_WRITEWATCH) any = TRUE;
++        else if (!(view->protect & VPROT_FREE_PLACEHOLDER)) return FALSE;
++    }
++    return any;
++}
++
++/* The write watches of the watched views in [base, base + size) (as
++ * is_watched_range_with_holes says), one view after the other. */
++static void kernel_get_write_watches_of_views( char *base, SIZE_T size, void **addresses, ULONG_PTR *count, BOOL reset )
++{
++    ULONG_PTR room = *count, got = 0, n;
++    char *end = base + size;
++    struct file_view *view;
++
++    for (view = first_view_in( base, size ); view && (char *)view->base < end && got < room; view = view_after( view ))
++    {
++        char *from, *to;
++
++        if (!(view->protect & VPROT_WRITEWATCH)) continue;
++        from = max( base, (char *)view->base );
++        to = min( end, (char *)view->base + view->size );
++        n = room - got;
++        kernel_get_write_watches( from, to - from, addresses + got, &n, reset );
++        got += n;
++    }
++    *count = got;
++}
++
++
+ 
+ struct alloc_area
+ {
+@@ -2478,9 +2592,10 @@ static void clear_native_views(void)
+  * Create a view and mmap the corresponding memory area.
+  * virtual_mutex must be held by caller.
+  */
+-static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+-                          unsigned int alloc_type, unsigned int vprot,
+-                          ULONG_PTR limit_low, ULONG_PTR limit_high, size_t align_mask )
++static NTSTATUS map_view_ex( struct file_view **view_ret, void *base, size_t size,
++                             unsigned int alloc_type, unsigned int vprot,
++                             ULONG_PTR limit_low, ULONG_PTR limit_high, size_t align_mask,
++                             BOOL file_follows )
+ {
+     int top_down = alloc_type & MEM_TOP_DOWN;
+     void *ptr;
+@@ -2503,7 +2618,20 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+         TRACE( "found view %p, size %p, protect %#x.\n", view->base, (void *)view->size, view->protect );
+ 
+         view->protect = vprot | VPROT_PLACEHOLDER;
+-        set_vprot( view, base, size, vprot );
++        /* With a file mapped over it next (virtual_map_section), the
++         * placeholder's anonymous memory stays inaccessible until then:
++         * made accessible first, it would let another thread read zeros and
++         * write what the mapping then replaces. */
++        if (!file_follows) set_vprot( view, base, size, vprot );
++        else if (!use_kernel_writewatch && view->protect & VPROT_WRITEWATCH)
++            set_page_vprot_bits( base, size, vprot & ~VPROT_WRITEWATCH, ~vprot & ~VPROT_WRITEWATCH );
++        else
++        {
++            BYTE page_vprot = vprot;
++            if (enable_write_exceptions && is_vprot_exec_write( page_vprot )) page_vprot |= VPROT_WRITEWATCH;
++            else if (use_kernel_writewatch && view->protect & VPROT_WRITEWATCH) page_vprot &= ~VPROT_WRITEWATCH;
++            set_page_vprot( base, size, page_vprot );
++        }
+         if (vprot & VPROT_WRITEWATCH)
+         {
+             kernel_writewatch_register_range( view, base, size );
+@@ -2557,6 +2685,14 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+ }
+ 
+ 
++
++static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
++                          unsigned int alloc_type, unsigned int vprot,
++                          ULONG_PTR limit_low, ULONG_PTR limit_high, size_t align_mask )
++{
++    return map_view_ex( view_ret, base, size, alloc_type, vprot, limit_low, limit_high, align_mask, FALSE );
++}
++
+ /***********************************************************************
+  *           map_file_into_view
+  *
+@@ -3798,7 +3934,7 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+ 
+-    res = map_view( &view, base, size, alloc_type, vprot, limit_low, limit_high, 0 );
++    res = map_view_ex( &view, base, size, alloc_type, vprot, limit_low, limit_high, 0, TRUE );
+     if (res) goto done;
+ 
+     TRACE( "handle=%p size=%lx offset=%s\n", handle, size, wine_dbgstr_longlong(offset.QuadPart) );
+@@ -5503,6 +5639,8 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+     else  /* commit the pages */
+     {
+         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
++        else if ((type & MEM_WRITE_WATCH) && !is_view_valloc( view ) && !(view->protect & VPROT_FREE_PLACEHOLDER))
++            status = kernel_writewatch_register_view( view );
+         else if (view->protect & SEC_FILE) status = STATUS_ALREADY_COMMITTED;
+         else if (view->protect & VPROT_FREE_PLACEHOLDER) status = STATUS_CONFLICTING_ADDRESSES;
+         else if (!(status = set_protection( view, base, size, protect )) && (view->protect & SEC_RESERVE))
+@@ -7154,6 +7292,11 @@ NTSTATUS WINAPI NtGetWriteWatch( HANDLE process, ULONG flags, PVOID base, SIZE_T
+         }
+         *granularity = page_size;
+     }
++    else if (is_watched_range_with_holes( base, size ))
++    {
++        kernel_get_write_watches_of_views( base, size, addresses, count, flags & WRITE_WATCH_FLAG_RESET );
++        *granularity = page_size;
++    }
+     else status = STATUS_INVALID_PARAMETER;
+ 
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );

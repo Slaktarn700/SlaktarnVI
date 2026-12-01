@@ -6,7 +6,7 @@
 //! memory categories already counted here into one approximation.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Counters since the last line.
@@ -238,9 +238,50 @@ pub(crate) fn mode() -> u8 {
     })
 }
 
-/// Per source range (start, length): copies, bytes, microseconds, memory type.
-type Ranges = HashMap<(usize, usize), (u64, u64, u64, u32)>;
+/// Per source range (start, length): copies, bytes, microseconds (only with
+/// `VICTORY_SPAN_TIMES=1`, [`crate::host::span_times`]), memory type.
+type Ranges = HashMap<(usize, usize), (u64, u64, u64, u32), std::hash::BuildHasherDefault<crate::host::AddressHash>>;
+
+/// What [`fold_ranges`] gathered since the last line.
 static RANGES: Mutex<Option<Ranges>> = Mutex::new(None);
+
+/// The threads' own ranges, as [`range`] counts them: each behind a lock
+/// nobody else takes but once a second ([`fold_ranges`]). One table and one
+/// lock for all of them had the threads of a flush wait for each other at
+/// every copy.
+static THREADS: Mutex<Vec<Arc<Mutex<Ranges>>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// This thread's, in [`THREADS`] too.
+    static MINE: Arc<Mutex<Ranges>> = {
+        let mine = Arc::new(Mutex::new(Ranges::default()));
+        THREADS.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
+        mine
+    };
+}
+
+/// Adds `of` to `to`.
+fn add_ranges(to: &mut Ranges, of: Ranges) {
+    for (key, (n, bytes, us, kind)) in of {
+        let e = to.entry(key).or_insert((0, 0, 0, kind));
+        (e.0, e.1, e.2) = (e.0 + n, e.1 + bytes, e.2 + us);
+    }
+}
+
+/// Once a second: what the threads counted goes into [`RANGES`]. A thread
+/// that ended is forgotten once its counts are in.
+pub(crate) fn fold_ranges() {
+    let mut all = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(Ranges::default);
+    THREADS.lock().unwrap_or_else(|e| e.into_inner()).retain(|theirs| {
+        // (Asked first: alone, nobody can add to it any more.)
+        let ended = Arc::strong_count(theirs) == 1;
+        // (The thread's lock is held for the taking alone.)
+        let taken = std::mem::take(&mut *theirs.lock().unwrap_or_else(|e| e.into_inner()));
+        add_ranges(all, taken);
+        !ended
+    });
+}
 
 /// Per range copied whole because its memory is not watched (start,
 /// length): copies and microseconds.
@@ -396,16 +437,144 @@ pub(crate) fn compared(src: usize, len: usize, written: usize) {
     e.1 += written as u64;
 }
 
-/// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
+/// A copy of `len` bytes from `src` (memory type `kind`) took `us`. Counted
+/// in this thread's table ([`THREADS`]).
 pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
-    let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
-    let e = map
-        .get_or_insert_with(HashMap::new)
-        .entry((src, len))
-        .or_insert((0, 0, 0, kind));
-    e.0 += 1;
-    e.1 += len as u64;
-    e.2 += us;
+    let count = |map: &mut Ranges| {
+        let e = map.entry((src, len)).or_insert((0, 0, 0, kind));
+        e.0 += 1;
+        e.1 += len as u64;
+        e.2 += us;
+    };
+    // (A thread on its way out has none any more.)
+    if MINE.try_with(|mine| count(&mut mine.lock().unwrap_or_else(|e| e.into_inner()))).is_err() {
+        count(RANGES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Ranges::default));
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    /// Tests: the ranges counted so far under `at + 0x1000_0000`, taken.
+    fn counted(from: usize) -> Ranges {
+        fold_ranges();
+        let mut all = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = all.get_or_insert_with(Ranges::default);
+        let keys: Vec<_> = mine.keys().copied().filter(|k| (from..from + 0x1000_0000).contains(&k.0)).collect();
+        keys.into_iter().map(|k| (k, mine.remove(&k).expect("just seen"))).collect()
+    }
+
+    /// What several threads count, folded while they count and after some of
+    /// them ended, is what one table behind one lock holds.
+    #[test]
+    fn the_threads_tables_hold_what_one_table_holds() {
+        const AT: usize = 0x7e00_0000_0000;
+        let one: Mutex<Ranges> = Mutex::new(Ranges::default());
+        let mut folded = Ranges::default();
+        for round in 0..4u64 {
+            std::thread::scope(|s| {
+                for t in 0..6u64 {
+                    let one = &one;
+                    s.spawn(move || {
+                        let mut x = 0x9E37_79B9 + round * 64 + t;
+                        for _ in 0..3000 {
+                            x ^= x << 13;
+                            x ^= x >> 7;
+                            x ^= x << 17;
+                            let (src, len, us) = (AT + (x % 97) as usize * 4096, 64 << (x >> 8 & 3), x >> 16 & 15);
+                            range(src, len, us, 0);
+                            let mut one = one.lock().unwrap();
+                            let e = one.entry((src, len)).or_insert((0, 0, 0, 0));
+                            (e.0, e.1, e.2) = (e.0 + 1, e.1 + len as u64, e.2 + us);
+                        }
+                    });
+                }
+                // Folds meanwhile.
+                for _ in 0..20 {
+                    add_ranges(&mut folded, counted(AT));
+                    std::thread::yield_now();
+                }
+            });
+        }
+        add_ranges(&mut folded, counted(AT));
+        let one = one.into_inner().unwrap();
+        assert_eq!(one.values().map(|v| v.0).sum::<u64>(), 4 * 6 * 3000);
+        assert!(one == folded, "{} ranges in one table, {} in the threads'", one.len(), folded.len());
+    }
+
+    /// Counting waits for nobody: not for a fold, nor for another thread that
+    /// counts.
+    #[test]
+    fn counting_takes_no_shared_lock() {
+        const AT: usize = 0x7c00_0000_0000;
+        // (The thread's own table is made first, which tells of it.)
+        let (go, gone) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+        let counting = std::thread::spawn(move || {
+            range(AT, 64, 0, 0);
+            gone.0.send(()).unwrap();
+            go.1.recv().unwrap();
+            range(AT, 64, 0, 0);
+            gone.0.send(()).unwrap();
+        });
+        gone.1.recv().unwrap();
+        MINE.with(|mine| {
+            let _mine = mine.lock().unwrap();
+            let _all = RANGES.lock().unwrap();
+            let _threads = THREADS.lock().unwrap();
+            go.0.send(()).unwrap();
+            let counted = gone.1.recv_timeout(std::time::Duration::from_secs(10));
+            assert!(counted.is_ok(), "it waits for a lock all threads share");
+        });
+        counting.join().unwrap();
+        assert_eq!(counted(AT).remove(&(AT, 64)).map(|v| v.0), Some(2));
+    }
+
+    /// The tables of ended threads are let go.
+    #[test]
+    fn ended_threads_leave_no_tables() {
+        let before = THREADS.lock().unwrap().len();
+        for _ in 0..50 {
+            std::thread::spawn(|| range(0x7f00_0000_0000, 64, 0, 0)).join().unwrap();
+            fold_ranges();
+        }
+        let after = THREADS.lock().unwrap().len();
+        // (Other tests' threads come and go beside this.)
+        assert!(after < before + 40, "{before} tables before, {after} after");
+        counted(0x7f00_0000_0000);
+    }
+
+    /// Nanoseconds a call, one table behind one lock (before) and the
+    /// threads' own (now): alone and from five threads at once. Run with
+    /// `cargo test -p victory-gpu --release --features diagnostics -- --ignored --nocapture ranges_cost`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn ranges_cost() {
+        type Before = HashMap<(usize, usize), (u64, u64, u64, u32)>;
+        static BEFORE: Mutex<Option<Before>> = Mutex::new(None);
+        fn before(src: usize, len: usize, us: u64, kind: u32) {
+            let mut map = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+            let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0, 0, kind));
+            (e.0, e.1, e.2) = (e.0 + 1, e.1 + len as u64, e.2 + us);
+        }
+        const N: usize = 400_000;
+        for (name, f) in [("one table", before as fn(usize, usize, u64, u32)), ("the threads' tables", range)] {
+            for threads in [1, 5] {
+                let began = std::time::Instant::now();
+                std::thread::scope(|s| {
+                    for t in 0..threads {
+                        s.spawn(move || {
+                            for i in 0..N {
+                                f(0x7d00_0000_0000 + (i * 7 + t) % 1100 * 65536, 4096, 0, 0);
+                            }
+                        });
+                    }
+                });
+                let ns = began.elapsed().as_nanos() as f64 / N as f64;
+                println!("{name}, {threads} threads: {ns:.1} ns a call of each thread");
+            }
+        }
+    }
 }
 
 /// Our own allocations alive now, by size of block (under 4 KiB, to 64 KiB,
@@ -448,7 +617,41 @@ fn block_class(size: usize) -> usize {
     }
 }
 
+/// Whether our own blocks are counted (`VICTORY_COUNT_ALLOC=0`: not; on by
+/// default): asked of the system without an allocation (the allocator asks),
+/// once, at the first block, so that what is counted made is counted let go.
+#[inline]
+fn counts() -> bool {
+    /// 0: not asked yet, 1: counted, 2: not.
+    static COUNTS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match COUNTS.load(Relaxed) {
+        0 => {
+            let on = asked_for();
+            COUNTS.store(if on { 1 } else { 2 }, Relaxed);
+            on
+        }
+        state => state == 1,
+    }
+}
+
+/// [`counts`], asked of the system. (Threads that ask at once get the same
+/// answer: nothing of ours sets variables.)
+#[cold]
+fn asked_for() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetEnvironmentVariableA(name: *const u8, value: *mut u8, length: u32) -> u32;
+    }
+    let mut value = [0u8; 4];
+    // SAFETY: a name that ends in a zero, and room of the length given.
+    let length = unsafe { GetEnvironmentVariableA(c"VICTORY_COUNT_ALLOC".as_ptr().cast(), value.as_mut_ptr(), value.len() as u32) };
+    !(length == 1 && value[0] == b'0')
+}
+
 fn own(size: usize, made: bool) {
+    if !counts() {
+        return;
+    }
     let class = block_class(size);
     let own = &OWN[bank()].0;
     if made {
@@ -471,7 +674,7 @@ const BIG: usize = 32 << 20;
 
 /// A block of [`BIG`] bytes or more was made at `at`, or released there.
 fn big(at: *mut u8, size: usize, made: bool) {
-    if size < BIG {
+    if size < BIG || !counts() {
         return;
     }
     for (place, bytes) in BIG_AT.iter().zip(&BIG_BYTES) {
@@ -496,6 +699,12 @@ fn big_blocks() -> String {
     if text.is_empty() { "none".into() } else { text.join(", ") }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Blocks this thread asked for (zeroed ones and grown ones apart).
+    pub(crate) static MADE_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The system's allocator with every block counted in [`OWN`] (two atomic
 /// additions per allocation and per release: diagnostics builds only).
 struct Counting;
@@ -504,6 +713,8 @@ struct Counting;
 // counters are kept beside it.
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        #[cfg(test)]
+        let _ = MADE_IN_TEST.try_with(|made| made.set(made.get() + 1));
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { std::alloc::System.alloc(layout) };
         if !at.is_null() {
@@ -592,6 +803,51 @@ mod own_tests {
         assert_eq!(block_class(1 << 20), 3);
     }
 
+    /// With `VICTORY_COUNT_ALLOC=0` nothing is counted, in a process of its
+    /// own (the variable is read at the first block).
+    #[test]
+    fn without_the_switch_nothing_is_counted() {
+        let exe = std::env::current_exe().unwrap();
+        for (value, says) in [(Some("0"), "counted 0 blocks"), (Some("1"), "counted some blocks"), (None, "counted some blocks")] {
+            let mut child = std::process::Command::new(&exe);
+            child.args(["--ignored", "--exact", "--nocapture", "copystat::own_tests::says_what_is_counted"]);
+            child.env_remove("VICTORY_COUNT_ALLOC");
+            if let Some(value) = value {
+                child.env("VICTORY_COUNT_ALLOC", value);
+            }
+            let out = child.output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(text.contains(says), "{value:?}: {text}");
+        }
+    }
+
+    /// For the test above.
+    #[test]
+    #[ignore = "another test runs it"]
+    fn says_what_is_counted() {
+        let block = std::hint::black_box(vec![1u8; 8 << 20]);
+        let big = std::hint::black_box(vec![1u8; 40 << 20]);
+        let blocks: u64 = (4..8).map(owned).sum();
+        assert_eq!(super::big_blocks() == "none", blocks == 0);
+        println!("counted {} blocks", if blocks == 0 { "0" } else { "some" });
+        drop((block, big));
+    }
+
+    /// Nanoseconds a block made and let go, with the counting and without
+    /// (`VICTORY_COUNT_ALLOC=0` in the environment). Benchmark.
+    #[test]
+    #[ignore = "benchmark"]
+    fn allocations_cost() {
+        const N: u32 = 2_000_000;
+        for _ in 0..3 {
+            let began = std::time::Instant::now();
+            for i in 0..N {
+                std::hint::black_box(Box::new(i));
+            }
+            println!("counted: {}; {:.1} ns a block", super::counts(), began.elapsed().as_nanos() as f64 / f64::from(N));
+        }
+    }
+
     /// A block of 32 MiB or more is listed by its size while it lives.
     #[test]
     fn big_blocks_are_listed_while_they_live() {
@@ -623,21 +879,7 @@ mod own_tests {
     }
 }
 
-/// The process's memory in bytes: in physical memory, and committed
-/// (private bytes).
-pub(crate) fn process_memory() -> (u64, u64) {
-    use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut c = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
-}
+pub(crate) use crate::host::process_memory;
 
 /// The PC's memory in bytes: physical memory free, and what is left to
 /// commit.
@@ -1005,7 +1247,7 @@ fn log_memory() {
     let views = crate::descriptor::views_kept();
     let own: Vec<u64> = (0..8).map(owned).collect();
     tracing::info!(
-        "memory, what holds it: {} host lists alive; their scratch memory: {} chunks {:.0} MB, of          them {} chunks {:.0} MB spare ({} taken from the spare ones so far); their other upload          buffers: {} alive {:.0} MB; windows outside buffers (grid {} KiB): {:.0} MB of their          pages ever copied, {} shown by descriptor slots {:.0} MB, {} held by lists or the pass          over the heap {:.0} MB, {} asked for without a length {:.0} MB; buffer views of the heap          whose slot showed another copy than the one brought up to date: {}; distinct views          kept: {} ({} free) {:.0} MB; our own allocations: {:.0} MB in {} blocks (under 4 KiB          {:.0} MB in {}, to 64 KiB {:.0} MB in {}, to 1 MiB {:.0} MB in {}, larger {:.0} MB in {})",
+        "memory, what holds it: {} host lists alive; their scratch memory: {} chunks {:.0} MB, of          them {} chunks {:.0} MB spare ({} taken from the spare ones so far); their other upload          buffers: {} alive {:.0} MB; windows outside buffers (grid {} KiB): {:.0} MB of their          pages ever copied, {} shown by descriptor slots {:.0} MB, {} held by lists or the pass          over the heap {:.0} MB, {} asked for without a length {:.0} MB; buffer views of the heap          whose slot showed another copy than the one brought up to date: {}; distinct views          kept: {} ({} free) {:.0} MB; our own allocations: {:.0} MB in {} blocks (under 4 KiB          {:.0} MB in {}, to 64 KiB {:.0} MB in {}, to 1 MiB {:.0} MB in {}, larger {:.0} MB in {}){}",
         alive[0],
         alive[1],
         mb(alive[2]),
@@ -1036,7 +1278,10 @@ fn log_memory() {
         own[6],
         mb(own[3]),
         own[7],
+        if counts() { "" } else { " (not counted: VICTORY_COUNT_ALLOC=0)" },
     );
+    tracing::info!("memory, {}", crate::slotcopy::line());
+    crate::descriptor::filler::say();
     // Round 2: what the view table still holds and what goes around it,
     // what host lists cost, the card's share that is the layer's own or
     // the title's no more, and which big blocks are ours.
@@ -1092,6 +1337,39 @@ fn log_memory() {
         mb(crate::shadow::SUPERSEDED[1].load(Relaxed)),
         mb(crate::shadow::window_mapped_bytes()),
         lists[3],
+    );
+    // What a cap on the windows can give back, and what it costs (counted
+    // with it off too).
+    let peak = crate::shadow::window_peak_counts();
+    tracing::info!(
+        "memory, window peak: windows in the PC's memory that no list, pass or slot holds, by the time since \
+         their last ask: under 2 s {} {:.0} MB, to 5 s {} {:.0} MB, to 10 s {} {:.0} MB, longer {} {:.0} MB; \
+         {:.0} MB of their pages were never copied; windows another holds whole: {:.0} MB held, {:.0} MB unheld; \
+         let go by the cap (VICTORY_WINDOW_PEAK=1): {} {:.0} MB; made again within 10 s: {} {:.0} MB of those that \
+         went idle (and {:.0} MB in part by another window), {} {:.0} MB of those another held whole (and {:.0} MB), \
+         {} {:.0} MB of those the cap let go (and {:.0} MB)",
+        peak[0],
+        mb(peak[1]),
+        peak[2],
+        mb(peak[3]),
+        peak[4],
+        mb(peak[5]),
+        peak[6],
+        mb(peak[7]),
+        mb(peak[10]),
+        mb(peak[8]),
+        mb(peak[9]),
+        peak[11],
+        mb(peak[12]),
+        peak[13],
+        mb(peak[14]),
+        mb(peak[15]),
+        peak[16],
+        mb(peak[17]),
+        mb(peak[18]),
+        peak[19],
+        mb(peak[20]),
+        mb(peak[21]),
     );
     if memory_categories() {
         let fields: &[(&str, u64)] = &[
@@ -1159,6 +1437,8 @@ struct Submitter {
     lock: u64,
     inside_user: u64,
     inside_kernel: u64,
+    /// From its calls to their returns: wall time.
+    inside: u64,
 }
 
 /// By thread: the submitting threads, and list-call time (nanoseconds,
@@ -1170,8 +1450,9 @@ thread_local! {
     /// This thread's last submission: when it returned ([`now_us`]) and the
     /// thread's processor time then (user, kernel).
     static LEFT: std::cell::Cell<Option<(u64, u64, u64)>> = const { std::cell::Cell::new(None) };
-    /// The thread's processor time when its running submission was called.
-    static ENTERED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// The thread's processor time when its running submission was called,
+    /// and when that was ([`now_us`]).
+    static ENTERED: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
     /// List-call nanoseconds of this thread since its last submission.
     static OURS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// List-call time not yet added to `RECORDERS` (nanoseconds, calls).
@@ -1252,12 +1533,13 @@ pub(crate) fn recorded(started: std::time::Instant) {
 /// submission lock).
 pub(crate) fn submission_begins() {
     let now = now_us();
+    crate::blocked::inside(true);
     INSIDE.fetch_add(1, Relaxed);
     if !SUBMITTED_SINCE.load(Relaxed) && !SUBMITTED_SINCE.swap(true, Relaxed) {
         add(C::UntilSubmitUs, now.saturating_sub(PRESENTED_AT.load(Relaxed)));
     }
     let (user, kernel) = thread_times();
-    ENTERED.with(|e| e.set((user, kernel)));
+    ENTERED.with(|e| e.set((user, kernel, now)));
     let ours = OURS.with(|o| o.replace(0));
     if let Some((left, u, k)) = LEFT.with(|l| l.get()) {
         let mut all = SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1273,10 +1555,11 @@ pub(crate) fn submission_begins() {
 /// submission lock.
 pub(crate) fn submission_ends(lock: u64) {
     let now = now_us();
+    crate::blocked::inside(false);
     INSIDE.fetch_sub(1, Relaxed);
     SUBMITTED_AT.store(now, Relaxed);
     let (user, kernel) = thread_times();
-    let (u, k) = ENTERED.with(|e| e.get());
+    let (u, k, called) = ENTERED.with(|e| e.get());
     LEFT.with(|l| l.set(Some((now, user, kernel))));
     OURS.with(|o| o.set(0));
     let mut all = SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1285,6 +1568,7 @@ pub(crate) fn submission_ends(lock: u64) {
     s.lock += lock;
     s.inside_user += user.saturating_sub(u);
     s.inside_kernel += kernel.saturating_sub(k);
+    s.inside += now.saturating_sub(called);
 }
 
 /// The submissions being prepared now.
@@ -1301,6 +1585,11 @@ pub(crate) fn phase() -> u32 {
     } else {
         u32::from(RECORDED_SINCE.load(Relaxed))
     }
+}
+
+/// Whether a submission followed the last present.
+pub(crate) fn submitted_since_present() -> bool {
+    SUBMITTED_SINCE.load(Relaxed)
 }
 
 /// The title calls its present (before our own copy to the window runs).
@@ -1640,12 +1929,13 @@ pub(crate) fn log(frames: f64) {
     }
     let mut submitters = std::mem::take(&mut *SUBMITTERS.lock().unwrap_or_else(|e| e.into_inner()));
     submitters.sort_by_key(|s| std::cmp::Reverse(s.1.submissions));
+    let lane = crate::blocked::lane_id();
     for (id, s) in submitters.into_iter().take(4) {
         let per = |v: u64| v as f64 / 1e3 / frames;
         tracing::info!(
             "  thread {id} submitted {:.1}x/frame: between its submissions {:.1} ms (running \
              {:.1} ms user + {:.1} ms kernel; {:.1} ms in list calls), in them running {:.1} ms \
-             user + {:.1} ms kernel, {:.1} ms waiting for the submission lock",
+             user + {:.1} ms kernel, {:.1} ms waiting for the submission lock{}",
             s.submissions as f64 / frames,
             per(s.between),
             per(s.between_user),
@@ -1654,6 +1944,7 @@ pub(crate) fn log(frames: f64) {
             per(s.inside_user),
             per(s.inside_kernel),
             per(s.lock),
+            if id == lane { crate::blocked::line(frames, s.inside, s.inside_user + s.inside_kernel) } else { String::new() },
         );
     }
     let mut recorders = std::mem::take(&mut *RECORDERS.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1667,6 +1958,7 @@ pub(crate) fn log(frames: f64) {
     log_memory();
     #[cfg(feature = "diagnostics")]
     crate::watch::alone_line(frames);
+    fold_ranges();
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
@@ -1688,10 +1980,11 @@ pub(crate) fn log(frames: f64) {
             info.Type
         });
         tracing::info!(
-            "  copied from {src:#x}+{len:#x} (memory {kind:#x}): {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame",
+            "  copied from {src:#x}+{len:#x} (memory {kind:#x}): {:.1}x/frame, {:.2} MB/frame, {:.2} ms/frame{}",
             n as f64 / frames,
             bytes as f64 / 1e6 / frames,
-            us as f64 / 1e3 / frames
+            us as f64 / 1e3 / frames,
+            if crate::host::span_times() { "" } else { " (not timed without VICTORY_SPAN_TIMES=1)" }
         );
     }
 }

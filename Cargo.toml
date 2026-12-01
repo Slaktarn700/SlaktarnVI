@@ -69,11 +69,17 @@ undocumented_unsafe_blocks = "allow"
 # gigabytes of game data; keep them fast even in debug builds.
 opt-level = 2
 
+# What is played with: one unit of code a crate and thin link-time
+# optimization across them (a longer build).
 [profile.release]
 debug = "line-tables-only"
+codegen-units = 1
+lto = "thin"
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+codegen-units = 16
+lto = false

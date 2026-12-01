@@ -22,17 +22,18 @@ pub(crate) fn host_fidelityfx_enabled() -> bool {
     HOST_FIDELITYFX.load(Ordering::Acquire)
 }
 
-/// The host upscaler's provider name ("4.1.1 *" and the like), for the panel.
-static UPSCALER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// The host upscaler's provider name ("4.1.1 *" and the like) and its render
+/// width over its output width, for the panel.
+static UPSCALER: std::sync::Mutex<Option<(String, f64)>> = std::sync::Mutex::new(None);
 
-/// The host made an upscaler context with this provider.
-pub fn note_upscaler(provider: &str) {
-    *UPSCALER.lock().unwrap_or_else(|e| e.into_inner()) = Some(provider.to_owned());
+/// The host made an upscaler context with this provider, at this scale.
+pub fn note_upscaler(provider: &str, scale: f64) {
+    *UPSCALER.lock().unwrap_or_else(|e| e.into_inner()) = Some((provider.to_owned(), scale));
 }
 
-/// The host upscaler's provider name, once one was made.
+/// The host upscaler's provider name and render scale, once one was made.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) fn upscaler() -> Option<String> {
+pub(crate) fn upscaler() -> Option<(String, f64)> {
     UPSCALER.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
@@ -110,7 +111,6 @@ pub struct FrameInputs {
 /// Turns on AMD frame generation for upscaled frames (diagnostics) with
 /// `amd_fidelityfx_framegeneration_dx12.dll` from `dir`: the presenter's
 /// swap chain becomes its proxy. The DLL's path, or why not.
-#[cfg(feature = "diagnostics")]
 pub fn use_frame_generation(dir: &std::path::Path, ml: bool) -> Result<String, String> {
     crate::framegen::load(dir, ml)
 }
@@ -118,7 +118,6 @@ pub fn use_frame_generation(dir: &std::path::Path, ml: bool) -> Result<String, S
 /// At a host upscale recorded into the title list `list`: its depth and
 /// motion textures (title resources) and constants feed frame generation
 /// for the next present, once the list has run. Nothing when it is off.
-#[cfg(feature = "diagnostics")]
 pub fn frame_generation_inputs(list: *const Object, depth: *const Object, motion: *const Object, frame: FrameInputs) {
     if !crate::framegen::enabled() {
         return;

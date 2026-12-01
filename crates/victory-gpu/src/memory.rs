@@ -490,6 +490,8 @@ struct Stats {
     packed: u64,
     packed_bytes: u64,
     gone: u64,
+    /// Of them, replaced by another one at the same address.
+    replaced: u64,
     /// Pages that came for an address in constants, a written view, another
     /// view, a structure named in upload memory.
     came: [u64; 4],
@@ -1051,6 +1053,36 @@ impl Memory {
         self.stats.gone += 1;
     }
 
+    /// The packed structure at `address` gave way to another one at the same
+    /// address ([`Memory::land`]): as [`Memory::gone`], but its pages stay
+    /// where they are, and the new structure of `len` bytes takes them as they
+    /// are (`VICTORY_BVH_KEEP_REPLACED=0`: given back, as before). Those past
+    /// its end are given back as ever.
+    ///
+    /// Given back and placed again they would go to other places in the
+    /// arenas, while the submission that lands the new structure has asked
+    /// the write watch already: the card's directory would still name the old
+    /// places when the builder unpacks the new structure there, and its
+    /// packed bytes would go up to the new ones, where nothing unpacks them
+    /// again; rays then walk packed bytes as nodes. VIctory-NVIDIA 49269a7,
+    /// MJ26 792c4c1a (there, on our card: +5 fps).
+    fn replaced(&mut self, address: u64, len: u64) {
+        self.stats.replaced += 1;
+        if !keep_replaced() {
+            return self.gone(address);
+        }
+        let Some(packed) = self.packed.remove(&address) else { return };
+        let last = (address + len - 1) / PAGE;
+        for page in address / PAGE..=(address + packed.len - 1) / PAGE {
+            let Some(held) = self.pages.get_mut(&page) else { continue };
+            held.owners = held.owners.saturating_sub(1);
+            if held.owners == 0 && held.theirs && page > last {
+                self.give_back(page);
+            }
+        }
+        self.stats.gone += 1;
+    }
+
     /// The pages of the ranges the title let go of before the last frame
     /// began ([`title_let_go`]) that are not committed memory now are given
     /// back. (A frame later: views are unmapped and mapped again on the
@@ -1277,7 +1309,7 @@ impl Memory {
                 return;
             }
             if known.header != header {
-                self.gone(address);
+                self.replaced(address, len);
             }
         }
         let last = (address + len - 1) / PAGE;
@@ -1674,7 +1706,7 @@ impl Memory {
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
-             {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
+             {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went ({} replaced), \
              and pages for constants {}, views written {}, others {}, upload memory {}, faults {} (from faults {} held now, {} taken in all, {} held after the first 8192 and {}); \
              since the last line {} different pages faulted, {:.1} a frame left without a copy by the bounds (the memory; of pages from faults held, {}), \
              {:.1} a frame in memory that is not committed (stray, not taken); \
@@ -1697,6 +1729,7 @@ impl Memory {
             self.windows,
             s.packed_bytes >> 10,
             s.gone,
+            s.replaced,
             s.came[0],
             s.came[1],
             s.came[2],
@@ -1796,6 +1829,93 @@ fn asks_size(written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) -> b
     threads == Some([1, 1, 1])
         && matches!(*constants, [_, hi, 1..=3, ..] if (1..0x20).contains(&hi))
         && written.first().is_some_and(|&at| crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK))
+}
+
+/// The title's small buffer copies out of the builder's compacted sizes take
+/// what the builder stored, not what title memory held at submission
+/// (`HostList::late_size_copy`). On whenever the builder is
+/// (`VICTORY_BVH_BUILDER=1`); `VICTORY_BVH_SIZE_COPY=0` turns it off. After
+/// VIctory-NVIDIA 1788f11 and MJ26 f6e40733, 0f116d96 (there, on our card:
+/// 8.9 and 9.2 fps without, 14.6 and 19.7 with).
+pub(crate) fn size_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        size_copies_asked(
+            std::env::var("VICTORY_BVH_SIZE_COPY").ok().as_deref(),
+            std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"),
+        )
+    })
+}
+
+/// [`size_copies`] of the switch's value and whether the builder is on.
+fn size_copies_asked(value: Option<&str>, builder: bool) -> bool {
+    builder && value.is_none_or(|v| v.trim() != "0")
+}
+
+/// The 4 KiB pages the builder's size programs store in ([`size_copies`]).
+static SIZE_PAGES: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether `[at, at + len)` lies in pages the builder's size programs store in.
+pub(crate) fn in_size_pages(at: u64, len: u64) -> bool {
+    let pages = SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    len > 0 && (at / 4096..=(at + len - 1) / 4096).all(|p| pages.contains(&p))
+}
+
+/// With [`size_copies`]: small title copies that could not be placed, put
+/// behind their list (`late`) or left at submission; a line now and then.
+pub(crate) fn size_copy_counted(late: bool) {
+    static COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    use std::sync::atomic::Ordering::Relaxed;
+    let n = COUNTS[usize::from(late)].fetch_add(1, Relaxed) + 1;
+    if late && (n.is_power_of_two() || n.is_multiple_of(5000)) {
+        tracing::info!(
+            "structure size copies: {n} small copies out of the builder's sizes done behind their list, {} other small copies left at submission, {} size pages (VICTORY_BVH_SIZE_COPY)",
+            COUNTS[0].load(Relaxed),
+            SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner()).len()
+        );
+    }
+}
+
+/// Free pages there are, at least, when a list that builds is recorded:
+/// [`SPARE`], or `VICTORY_ARENA_SPARE=<pages>`. A packed structure that comes
+/// at a submission takes its pages from these alone, and a page it finds no
+/// place for reads 0 while the builder unpacks it there.
+fn spare() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_ARENA_SPARE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(SPARE))
+}
+
+/// The title asked the structure builder to unpack packed structures whose
+/// unpacking reads these title ranges (their vertices, indices, transforms:
+/// `victory_hle`'s `rehydrate_prep`). With `apply` they are made ready now,
+/// before the builder records its stages: those read them by address through
+/// pointers in their inputs, which nothing else here sees, and a page without
+/// a copy reads 0 at a stage that runs once. The pages without a copy before
+/// and after, and the frame. (MJ26 54437e26.)
+pub fn prepare_inputs(ranges: &[(u64, u64)], apply: bool) -> (u32, u32, u64) {
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = guard.as_mut() else { return (0, 0, 0) };
+    let missing =
+        |m: &Memory, at: u64, len: u64| (at / PAGE..=(at + len - 1) / PAGE).filter(|&p| m.copy_of(p).is_none()).count() as u32;
+    let (mut before, mut after) = (0, 0);
+    for &(at, len) in ranges {
+        if len == 0 || at < 1 << 32 {
+            continue;
+        }
+        let len = len.min(PACKED);
+        before += missing(m, at, len);
+        if apply {
+            m.ready(at, len);
+        }
+        after += missing(m, at, len);
+    }
+    (before, after, m.frame)
+}
+
+/// See [`Memory::replaced`].
+fn keep_replaced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BVH_KEEP_REPLACED").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Whether one of `lists` asks for sizes.
@@ -1962,7 +2082,10 @@ pub(crate) fn ready(
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
-    while builds && m.free.len() < SPARE && m.held() + m.free.len() < MOST && m.another() {}
+    if builds && size_copies() && asks_size(written, constants, threads) {
+        SIZE_PAGES.lock().unwrap_or_else(|e| e.into_inner()).insert(written[0] / 4096);
+    }
+    while builds && m.free.len() < spare() && m.held() + m.free.len() < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
@@ -2314,6 +2437,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn size_copies_go_with_the_builder_unless_switched_off() {
+        assert!(size_copies_asked(None, true));
+        assert!(size_copies_asked(Some("1"), true));
+        assert!(!size_copies_asked(Some(" 0 "), true));
+        assert!(!size_copies_asked(None, false));
+        assert!(!size_copies_asked(Some("1"), false));
+    }
+
+    #[test]
     fn dwords_that_changed_are_runs_of_their_bytes() {
         let mut masks = [0u8; 2048];
         // Records 0-2 whole, 63 and 64 whole (a run over a word of masks),
@@ -2588,6 +2720,32 @@ mod tests {
     fn bytes(at: usize) -> &'static [u8] {
         // SAFETY: a page of an arena of the test's, or of its title memory.
         unsafe { std::slice::from_raw_parts(at as *const u8, PAGE as usize) }
+    }
+
+    /// A packed structure replaced at its address keeps its pages where they
+    /// are (the card's directory names them already), but for those past the
+    /// new one's end; one that is gone gives all of them back.
+    #[test]
+    fn a_structure_replaced_at_its_address_keeps_its_pages() {
+        let (mut m, first) = rig(3);
+        let pages = first..first + 3;
+        for page in pages.clone() {
+            assert!(m.map(page));
+            let held = m.pages.get_mut(&page).unwrap();
+            (held.owners, held.theirs) = (1, true);
+        }
+        let address = first * PAGE;
+        m.packed.insert(address, Packed { frame: 1, len: 3 * PAGE, header: 1 });
+        let before: Vec<_> = pages.clone().map(|p| entry(&m, p)).collect();
+        m.replaced(address, 2 * PAGE);
+        assert_eq!(entry(&m, first), before[0]);
+        assert_eq!(entry(&m, first + 1), before[1]);
+        assert_eq!(entry(&m, first + 2)[0], 0, "past the new one's end");
+        assert!(m.packed.is_empty() && m.pages[&first].owners == 0 && m.pages[&first].theirs);
+        m.pages.get_mut(&first).unwrap().owners = 1;
+        m.packed.insert(address, Packed { frame: 1, len: PAGE, header: 2 });
+        m.gone(address);
+        assert_eq!(entry(&m, first)[0], 0);
     }
 
     /// Pages of zeros taken from faults share one place of zeros, read-only

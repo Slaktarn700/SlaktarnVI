@@ -3,7 +3,9 @@
 //! slot of a texture picked by index is written (or its memory is mapped or
 //! written) to the moment the pass brought it up to date, apart for slots
 //! whose memory was there at the first look and those that waited for it
-//! (the title's streaming, or ours of its files); and from an upload's
+//! (the title's streaming, or ours of its files; a change of a texture on
+//! the card that nothing told of is not timed, when it came is not known);
+//! and from an upload's
 //! recording to the slot that shows it being made from it, for a slot that
 //! showed another level of the texture meanwhile (a sharper level arriving)
 //! and for one that showed nothing of it (a texture new to the slot).

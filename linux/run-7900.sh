@@ -24,6 +24,15 @@ if [ -e "$PWD/../.victory-root" ]; then
 else
     STORE="$PWD"
 fi
+# The log of the run before is kept beside this one's. What stops a start is
+# said in the log as well as on the terminal: the launcher shows the log.
+LOG="${LOG:-7900.log}"
+[ -f "$LOG" ] && mv -f -- "$LOG" "${LOG%.log}-previous.log"
+fail() {
+    printf 'VALHALLA: %s\n' "$*" | tee -a "$LOG" >&2
+    echo "exit 1" >> "$LOG"
+    exit 1
+}
 # SKIP_INTRO=0: no Enter presses in the first 40 s (they skip the intro).
 keys=""
 if [ "${SKIP_INTRO:-1}" = 1 ]; then
@@ -42,29 +51,34 @@ keys=${keys#,}
 # scripts/play.ps1's settings.
 extra=(VICTORY_TEXTURE_NO_WAIT=1 VICTORY_RELAY=2 VICTORY_WIDE_BACK=1 VICTORY_CARD_REHASH_RUNS=1
        VICTORY_JOIN_COPIES=1 VICTORY_INDIRECT_WINDOW=1 VICTORY_RELAY_COPY=1 VICTORY_CARD_STEPS=2
-       VICTORY_INDIRECT_BATCH=2 VICTORY_MAP_THREADS=1 VICTORY_TITLE_PRIORITIES=0 VICTORY_CARD_AWAKE=1
+       VICTORY_INDIRECT_BATCH=2 VICTORY_MAP_THREADS=1 VICTORY_TITLE_PRIORITIES=0 VICTORY_CARD_AWAKE="${VICTORY_CARD_AWAKE:-1}"
        VICTORY_SHOW_AFTER=1 VICTORY_AMBIENT="${VICTORY_AMBIENT:-0.8}" VICTORY_D3D12_DRED="${VICTORY_D3D12_DRED:-light}"
        VICTORY_PORT_DESCRIPTORS=1 VICTORY_PORT_CONSTANTS="${VICTORY_PORT_CONSTANTS:-1}" VICTORY_PORT_PRIVATE=1
-       VICTORY_FRAME_INTERVAL_MS="${VICTORY_FRAME_INTERVAL_MS:-16.667}" VICTORY_PORT_CBV=1
+       VICTORY_FRAME_INTERVAL_MS="${VICTORY_FRAME_INTERVAL_MS:-16.667}" VICTORY_PORT_CBV="${VICTORY_PORT_CBV:-1}"
        VICTORY_OUTPUT="${VICTORY_OUTPUT:-2560x1440}")
 if [ "${SAFE:-0}" = 1 ]; then
-    extra+=(VICTORY_UNDER_WIDE=0 VICTORY_LAND_ECHO=0)
+    # (The learning stays: without it characters are stretched to a point, which no one wants of
+    # a safe mode.)
+    extra+=(VICTORY_UNDER_WIDE=0 VICTORY_LAND_ECHO=0 VICTORY_PORT_GUARD=0 VICTORY_CARD_STEPS_LEARN=1)
 else
-    # Renderer port 6 (VICTORY_PORT_GUARD=1, the guards' lock shared by faults and refreshes)
-    # stays off: A/B p90 -1.4 to -5 ms, but in a 15-minute walk with VICTORY_REFRESH_CHECK=1
-    # 61 blocks of a copy in the card's memory stayed stale three refreshes in a row while
-    # the title streamed (refreshes leave blocks they cannot claim). STATUS.md, 2026-11-27.
+    # Renderer port 6 (the guards' lock shared by faults and refreshes) is on by default since
+    # 2026-11-30: about -2 ms, 0 missed writes by the exact check (STATUS.md). VICTORY_PORT_GUARD=0: off.
     # avatarmanz#434 (card steps learn the places the title writes after sending, and
     # submissions reading them wait: against stretched characters): on. Off, a third of
     # the frames of the boat cutscene had a character's face, hair or clothes stretched to
     # a point (run ab2, 17 of 52 screen shots); on, none of 40 (run cs1). It costs about
     # 6 ms a frame there (19.5 against 22.2 fps): =0 for the speed without it.
-    # Windows of title memory in card memory the CPU maps (resizable BAR): no copy in the PC's
-    # RAM (run m3: 932 MB of them, shared memory 5.7 GB against 6.3). Off until a shore is checked
-    # with it: m3 showed black strips along shorelines (the user), not compared without it yet.
-    # =1536 to try.
+    # Windows of title memory in card memory the CPU maps (resizable BAR), not in the PC's RAM,
+    # which the card reads over the bus: 1536 MB, -4.5 ms a frame (four runs standing still,
+    # 58.3 57.6 without, 53.8 53.1 with; 2048 the same, 3072 leaves textures no room). Only
+    # while a fifth of the card is free. Run m3 showed black strips along shorelines (another
+    # fix since): not seen again, a shore not looked at yet. =0: none.
     extra+=(VICTORY_THIN=1 VICTORY_JOIN_PARTS=8 VICTORY_UPLOAD_AHEAD=1 VICTORY_CARD_STEPS_LEARN="${VICTORY_CARD_STEPS_LEARN:-1}"
-            VICTORY_WINDOWS_BAR_MB="${VICTORY_WINDOWS_BAR_MB:-0}")
+            VICTORY_WINDOWS_BAR_MB="${VICTORY_WINDOWS_BAR_MB:-1536}"
+            # The title's render-target pool (2.2 GB) left to the GPU: no guards, copies or
+            # landing for it. -4 ms (53.3 -> 49.1, 49.6); nothing on the CPU touched it in 2
+            # minutes walking (STATUS.md, 2026-11-30). =0: copied back as before.
+            VICTORY_GPU_ONLY="${VICTORY_GPU_ONLY:-1}")
 fi
 # RT=1: the title's ray-traced indirect light and reflections; rooms lit only by bounced
 # light keep a band of the stand-in's light (VICTORY_AMBIENT_RT, upstream's -RayTracing).
@@ -76,7 +90,16 @@ if [ "${PATCHED:-1}" = 1 ] && [ -x "$PWD/proton-patched/files/bin/wineserver" ];
 fi
 # GAME_DIR: the game's folder (its own files; default game/ beside this script).
 gamedir="${GAME_DIR:-$PWD/game}"
-run=(./run-victory.sh run "$gamedir/${GAME_EXE:?set GAME_EXE to the file name of the game executable}" --execute)
+[ -d "$gamedir" ] || fail "the game's folder is not there: $gamedir (choose it in the launcher's settings, or GAME_DIR=)"
+# GAME_EXE: the executable's file name; without it, the folder's biggest one.
+if [ -n "${GAME_EXE:-}" ]; then
+    game="$gamedir/$GAME_EXE"
+    [ -f "$game" ] || fail "no $GAME_EXE in the game's folder (GAME_EXE names it)"
+else
+    game="$(find "$gamedir" -maxdepth 1 -type f -iname '*.exe' -size +4096k -printf '%s\t%p\n' 2>/dev/null | sort -rn | head -1 | cut -f2-)"
+    [ -n "$game" ] || fail "no executable in the game's folder (or set GAME_EXE to its name): $gamedir"
+fi
+run=(./run-victory.sh run "$game" --execute)
 # CONSOLE=series-s: the title believes it runs on that console (its lighter settings).
 [ -n "${CONSOLE:-}" ] && run+=(--console "$CONSOLE")
 # The program: bin/valhalla.exe in a package, else this tree's build.
@@ -85,10 +108,12 @@ for built in "$PWD/target-7900/x86_64-pc-windows-msvc/diag" "$PWD/../target/x86_
              "$PWD/../target/x86_64-pc-windows-msvc/release" "$PWD/../target/diag" "$PWD/../target/release"; do
     [ -f "$exe" ] || exe="$built/valhalla.exe"
 done
+exe="${EXE:-$exe}"
+[ -f "$exe" ] || fail "Valhalla is not built yet: no $exe (README, step 1)"
 # GPU and CPU once a second beside the game's log: <log>-hw.tsv (hw-log.py,
 # read-only; ends with the game).
 # NO_HW_LOG=1: without it.
-hwlog="${LOG:-7900.log}"
+hwlog="$LOG"
 [ "${NO_HW_LOG:-0}" = 1 ] || python3 -I "$PWD/hw-log.py" "${hwlog%.log}-hw.tsv" 180 >/dev/null 2>&1 &
 [ -n "${SECS:-}" ] && run=(timeout "$SECS" "${run[@]}")
 env "${extra[@]}" \
@@ -97,7 +122,11 @@ VICTORY_PANEL="${VICTORY_PANEL:-1}" \
 VICTORY_PIPELINE_WAIT_MS="${VICTORY_PIPELINE_WAIT_MS:-30}" \
 VICTORY_PIPELINE_BOOK="${VICTORY_PIPELINE_BOOK:-1}" \
 VICTORY_CACHE_DIR="${VICTORY_CACHE_DIR:-$STORE/victory-data/cache-7900}" \
-VICTORY_EXE="${EXE:-$exe}" \
+VICTORY_EXE="$exe" \
 VICTORY_GAME_DIR="Z:${gamedir//\//\\}" \
-    "${run[@]}" 2>&1 | sed -u 's/\x1b\[[0-9;]*m//g' > "${LOG:-7900.log}"
-echo "exit $?" >> "${LOG:-7900.log}"
+    "${run[@]}" 2>&1 | sed -u 's/\x1b\[[0-9;]*m//g' >> "$LOG"
+rc=${PIPESTATUS[0]}
+# (What stopped it, if a script of ours did, also where it was started from.)
+grep -a '^VALHALLA: ' "$LOG" >&2
+echo "exit $rc" >> "$LOG"
+exit "$rc"

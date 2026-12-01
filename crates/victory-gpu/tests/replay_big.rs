@@ -7,6 +7,9 @@
 //! memory) and `BIG_FOLDER` (a temporary one) change it.
 #![cfg(all(windows, feature = "diagnostics"))]
 
+#[path = "../../victory-shader/src/test_display.rs"]
+mod test_display;
+
 use std::mem::ManuallyDrop;
 use std::time::Instant;
 

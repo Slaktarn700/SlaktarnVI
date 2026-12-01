@@ -52,6 +52,11 @@ const GET_VERSIONS: u64 = 4;
 const OVERRIDE_VERSION: u64 = 5;
 const GET_PROVIDER_VERSION: u64 = 6;
 const MEMORY_USAGE_WITH_DEVICE: u64 = 0x1_0009;
+const GLOBAL_DEBUG: u64 = 1;
+const UPSCALE_RATIO: u64 = 0x1_0002;
+const RENDER_SIZE: u64 = 0x1_0003;
+const JITTER_PHASES: u64 = 0x1_0004;
+const JITTER_OFFSET: u64 = 0x1_0005;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -142,6 +147,64 @@ struct OverrideVersion {
 
 const _: () = assert!(size_of::<OverrideVersion>() == 0x18);
 
+/// The jitter phase count query. The title divides by the answer every frame
+/// and looks at no return code (`victory_loader::resolution`'s notes).
+#[repr(C)]
+struct JitterPhases {
+    header: Header,
+    render_width: u32,
+    output_width: u32,
+    count: *mut i32,
+}
+
+/// The jitter offset query: the frame's place among the phases, two floats.
+#[repr(C)]
+struct JitterOffset {
+    header: Header,
+    index: i32,
+    phases: i32,
+    x: *mut f32,
+    y: *mut f32,
+}
+
+const _: () = assert!(size_of::<JitterPhases>() == 0x20 && size_of::<JitterOffset>() == 0x28);
+
+/// FidelityFX's phase count, 8 x (output / render)^2 cut to a whole number,
+/// but never below 1.
+fn phase_count(render_width: u32, output_width: u32) -> i32 {
+    if render_width == 0 {
+        return 1;
+    }
+    let ratio = output_width as f32 / render_width as f32;
+    ((8.0 * ratio * ratio) as i32).max(1)
+}
+
+/// FidelityFX's jitter: Halton sequences of bases 2 and 3, less a half.
+fn jitter(index: i32, phases: i32) -> [f32; 2] {
+    let at = index.rem_euclid(phases.max(1)) as u32 + 1;
+    let halton = |base: u32| {
+        let (mut i, mut f, mut r) = (at, 1.0f32, 0.0f32);
+        while i > 0 {
+            f /= base as f32;
+            r += f * (i % base) as f32;
+            i /= base;
+        }
+        r - 0.5
+    };
+    [halton(2), halton(3)]
+}
+
+/// The host's answer to a phase count query (`code`, and what it wrote to
+/// `count`) kept if it is one the title can divide by; else ours. Whether the
+/// host's was kept.
+fn settle_phases(code: u32, count: &mut i32, render_width: u32, output_width: u32) -> bool {
+    let kept = code == OK && *count >= 1;
+    if !kept {
+        *count = phase_count(render_width, output_width);
+    }
+    kept
+}
+
 /// The upscaler version asked for: `VICTORY_FSR_VERSION` (`4`, `3`, or a
 /// full one such as `3.1.6`), else FSR 4 with the launcher's FSR 4
 /// (`FSR4_UPGRADE=1`) and FSR 3 without it.
@@ -215,7 +278,6 @@ pub fn use_host_dir(dir: Option<&Path>) {
             tracing::info!(folder = %dir.display(), versions, "FidelityFX: the host's upscaler serves the title's");
             let _ = HOST.set(host);
             victory_gpu::external::enable_host_fidelityfx();
-            #[cfg(feature = "diagnostics")]
             if let Ok(mode) = std::env::var("VICTORY_FIDELITYFX_FRAMEGEN")
                 && matches!(mode.as_str(), "1" | "4")
             {
@@ -413,6 +475,8 @@ extern "C" fn ffxCreateContext(
     // SAFETY: a PC chain; the title's later descriptions live for the call.
     let code = unsafe { (host.create)(context, &mut upscale.header, memory) };
     if code != OK {
+        // SAFETY: the title passes its context slot.
+        unsafe { no_context(context) };
         tracing::error!(code, render = ?upscale.max_render, output = ?upscale.max_output, flags = format_args!("{:#x}", upscale.flags), "FidelityFX: the host refused the title's upscaler");
         return code;
     }
@@ -429,7 +493,10 @@ extern "C" fn ffxCreateContext(
     // SAFETY: a NUL-terminated name the DLL keeps, if any.
     let name = (!version.name.is_null())
         .then(|| unsafe { CStr::from_ptr(version.name) }.to_string_lossy());
-    victory_gpu::external::note_upscaler(name.as_deref().unwrap_or("?"));
+    victory_gpu::external::note_upscaler(
+        name.as_deref().unwrap_or("?"),
+        f64::from(upscale.max_render[0]) / f64::from(upscale.max_output[0].max(1)),
+    );
     tracing::info!(
         provider = name.as_deref().unwrap_or("?"),
         id = format_args!("{:#x}", version.id),
@@ -439,25 +506,42 @@ extern "C" fn ffxCreateContext(
         "FidelityFX: upscaler context on the host"
     );
     // SAFETY: a successful create wrote the context.
-    #[cfg(feature = "diagnostics")]
     context_flags(|f| f.insert(unsafe { *context } as usize, upscale.flags));
     OK
 }
 
 /// The creation flags of each upscaler context, for frame generation's
 /// (diagnostics).
-#[cfg(feature = "diagnostics")]
 fn context_flags<R>(f: impl FnOnce(&mut std::collections::HashMap<usize, u32>) -> R) -> R {
     static FLAGS: std::sync::Mutex<Option<std::collections::HashMap<usize, u32>>> = std::sync::Mutex::new(None);
     f(FLAGS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
 }
 
-extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
-    #[cfg(feature = "diagnostics")]
+/// Empties the slot after a refused create. The title looks at no code: what
+/// it calls next must find no context.
+///
+/// # Safety
+/// `context` is null or writable.
+unsafe fn no_context(context: *mut *mut c_void) {
     if !context.is_null() {
-        // SAFETY: the title passes its context slot.
-        context_flags(|f| f.remove(&(unsafe { *context } as usize)));
+        // SAFETY: the caller's promise.
+        unsafe { *context = null_mut() };
     }
+}
+
+/// Whether the title's context slot holds a context. A create that failed left
+/// none, the title calls on all the same, and the host reads through it.
+fn made(context: *mut *mut c_void) -> bool {
+    // SAFETY: the title passes its context slot, or null.
+    !context.is_null() && !unsafe { *context }.is_null()
+}
+
+extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+    if !made(context) {
+        return PARAMETER;
+    }
+    // SAFETY: the title passes its context slot.
+    context_flags(|f| f.remove(&(unsafe { *context } as usize)));
     // SAFETY: the title passes its context.
     HOST.get()
         .map_or(NO_PROVIDER, |h| unsafe { (h.destroy)(context, memory) })
@@ -465,9 +549,32 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
 
 /// Settings (key-value pairs, debug messages) name nothing console-specific.
 extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    let Some(host) = HOST.get() else {
+        return NO_PROVIDER;
+    };
+    let Some(context) = context_for(context, desc) else {
+        return PARAMETER;
+    };
     // SAFETY: the title passes its context and descriptions.
-    HOST.get()
-        .map_or(NO_PROVIDER, |h| unsafe { (h.configure)(context, desc) })
+    unsafe { (host.configure)(context, desc) }
+}
+
+/// The context slot to give the host for a query or a setting: the title's;
+/// without a context none, for the kinds that need none, else not at all.
+fn context_for(context: *mut *mut c_void, desc: *const Header) -> Option<*mut *mut c_void> {
+    if desc.is_null() {
+        return None;
+    }
+    if made(context) {
+        return Some(context);
+    }
+    // SAFETY: the title passes a description.
+    let kind = unsafe { (*desc).kind };
+    if matches!(kind, GLOBAL_DEBUG | UPSCALE_RATIO | RENDER_SIZE) {
+        return Some(null_mut());
+    }
+    once!(warn, kind = format_args!("{kind:#x}"), "FidelityFX: a call without a context (its create was refused); it did not run");
+    None
 }
 
 extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
@@ -488,8 +595,66 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         );
         return PARAMETER;
     }
-    // SAFETY: as above.
+    // The title uses the answers of these two whatever the return code says.
+    if kind == JITTER_PHASES || kind == JITTER_OFFSET {
+        // SAFETY: the title passes its context slot.
+        let ask = |desc| if made(context) { unsafe { (host.query)(context, desc) } } else { PARAMETER };
+        // SAFETY: the title's query, by its type.
+        return unsafe { answer_jitter(desc, ask) };
+    }
+    let Some(context) = context_for(context, desc) else {
+        return PARAMETER;
+    };
+    // SAFETY: the title passes its context and descriptions.
     unsafe { (host.query)(context, desc) }
+}
+
+/// Answers a jitter query with `ask` (the host); if that fails, as FidelityFX
+/// would. The code is the host's.
+///
+/// # Safety
+/// `desc` is a jitter query whose result pointers are null or writable.
+unsafe fn answer_jitter(desc: *mut Header, ask: impl FnOnce(*mut Header) -> u32) -> u32 {
+    // SAFETY: the caller's promise, also for what follows.
+    if unsafe { (*desc).kind } == JITTER_PHASES {
+        let (slot, render, output) = unsafe {
+            let q = &*desc.cast::<JitterPhases>();
+            (q.count, q.render_width, q.output_width)
+        };
+        if slot.is_null() {
+            return PARAMETER;
+        }
+        // What was there before is no answer of the host's.
+        unsafe { *slot = 0 };
+        let code = ask(desc);
+        let count = unsafe { &mut *slot };
+        let host_said = *count;
+        if settle_phases(code, count, render, output) {
+            once!(info, count = *count, render, output, "FidelityFX: jitter phases");
+        } else {
+            once!(warn, code, host_said, used = *count, render, output, "FidelityFX: the host gave no jitter phase count; ours is used");
+        }
+        return code;
+    }
+    let code = ask(desc);
+    if code != OK {
+        let q = unsafe { &*desc.cast::<JitterOffset>() };
+        let [x, y] = jitter(q.index, q.phases);
+        if !q.x.is_null() {
+            unsafe { *q.x = x };
+        }
+        if !q.y.is_null() {
+            unsafe { *q.y = y };
+        }
+        once!(warn, code, "FidelityFX: the host gave no jitter offset; ours is used");
+    }
+    code
+}
+
+/// A description as the host takes it: its header's address, with all of it
+/// behind.
+fn whole(dispatch: &mut DispatchUpscale) -> *mut Header {
+    std::ptr::from_mut(dispatch).cast()
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
@@ -509,6 +674,10 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         );
         return UNKNOWN_TYPE;
     }
+    if !made(context) {
+        once!(warn, "FidelityFX: an upscaling without a context (its create was refused); it did not run");
+        return PARAMETER;
+    }
     // SAFETY: an upscaling, by its type.
     let mut dispatch = unsafe { desc.cast::<DispatchUpscale>().read() };
     let title_list = dispatch.list.cast::<Object>().cast_const();
@@ -518,7 +687,6 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     // the upscaling never ran (a black screen).
     let run = move |list: *const Object| -> u32 {
         // Depth and motion as the title names them, for frame generation.
-        #[cfg(feature = "diagnostics")]
         let title = dispatch;
         // Alive for the call (the list holds them too).
         let mut textures = Vec::new();
@@ -555,10 +723,11 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         let code = victory_gpu::external::record(list, |host_list| {
             dispatch.list = host_list.as_raw();
             // SAFETY: the PC dispatch on host objects; the context is the host's.
-            unsafe { (host.dispatch)(context, &raw mut dispatch.header) }
+            // (The whole description: a closure that names one field has that
+            // field alone, and the host would read past it.)
+            unsafe { (host.dispatch)(context, whole(&mut dispatch)) }
         })
         .unwrap_or(PARAMETER);
-        #[cfg(feature = "diagnostics")]
         if code == OK && !context.is_null() {
             // SAFETY: the title passes its context slot.
             let flags = context_flags(|f| f.get(&(unsafe { *context } as usize)).copied()).unwrap_or(0);
@@ -586,7 +755,6 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
 /// `ffxDispatchDescUpscale`: jitter, motion-vector scale, render size,
 /// output size, sharpening, sharpness, frame time, pre-exposure, reset,
 /// camera, flags) and its context's creation `flags`.
-#[cfg(feature = "diagnostics")]
 fn frame_inputs(d: &DispatchUpscale, flags: u32) -> victory_gpu::external::FrameInputs {
     let f = |i: usize| f32::from_bits(d.rest[i]);
     victory_gpu::external::FrameInputs {
@@ -690,6 +858,119 @@ mod tests {
         assert_eq!(backend.header.next, &raw mut asked.header);
         assert_eq!((asked.header.kind, asked.id), (OVERRIDE_VERSION, 316));
         assert_eq!(asked.header.next, &raw mut rest);
+    }
+
+    /// The launcher's output widths and render scales (a third exact).
+    const OUTPUTS: [u32; 5] = [1280, 1664, 1920, 2560, 3840];
+    const SCALES: [(f32, i32); 5] = [(1.0, 8), (0.6667, 18), (0.5882, 23), (0.5, 32), (1.0 / 3.0, 72)];
+
+    /// The count at each, and never 0 at any sizes.
+    #[test]
+    fn the_phase_count_is_never_0() {
+        for output in OUTPUTS {
+            for (scale, want) in SCALES {
+                let render = (output as f32 * scale) as u32;
+                let got = phase_count(render, output);
+                // The render width is cut to a whole number: a count or so more.
+                assert!((want..=want + 1).contains(&got), "{render} -> {output}: {got}, not {want}");
+            }
+            for render in 0..=3 * output {
+                assert!(phase_count(render, output) >= 1, "{render} -> {output}");
+            }
+        }
+        assert_eq!(phase_count(1280, 3840), 72);
+        assert_eq!(phase_count(0, 1920), 1);
+        assert_eq!(phase_count(1920, 0), 1);
+        assert_eq!(phase_count(u32::MAX, 1), 1);
+        assert!(phase_count(1, u32::MAX) >= 1);
+    }
+
+    fn phases_asked(render: u32, output: u32, before: i32, ask: impl FnOnce(*mut Header) -> u32) -> (u32, i32) {
+        let mut count = before;
+        let mut q = JitterPhases { header: header(JITTER_PHASES, null_mut()), render_width: render, output_width: output, count: &mut count };
+        // SAFETY: a whole query of ours.
+        let code = unsafe { answer_jitter(&raw mut q.header, ask) };
+        (code, count)
+    }
+
+    /// What the host wrote, as a query does.
+    fn wrote(value: i32, code: u32) -> impl FnOnce(*mut Header) -> u32 {
+        move |q| {
+            // SAFETY: the query `phases_asked` made.
+            unsafe { *(*q.cast::<JitterPhases>()).count = value };
+            code
+        }
+    }
+
+    /// The crash: the title's count began at 0, a refused query left it there.
+    #[test]
+    fn the_title_never_gets_a_phase_count_it_cannot_divide_by() {
+        // The host's answer is kept, whatever the formula says.
+        assert_eq!(phases_asked(960, 1920, 0, wrote(32, OK)), (OK, 32));
+        assert_eq!(phases_asked(960, 1920, 0, wrote(7, OK)), (OK, 7));
+        // Refused and not written; an old value is no answer either.
+        assert_eq!(phases_asked(960, 1920, 0, |_| PARAMETER), (PARAMETER, 32));
+        assert_eq!(phases_asked(960, 1920, 5, |_| OK), (OK, 32));
+        assert_eq!(phases_asked(640, 1920, 5, |_| PARAMETER), (PARAMETER, 72));
+        // Written, but 0, negative, or with a failure.
+        assert_eq!(phases_asked(853, 2560, 0, wrote(0, OK)), (OK, 72));
+        assert_eq!(phases_asked(960, 1920, 0, wrote(-3, OK)), (OK, 32));
+        assert_eq!(phases_asked(960, 1920, 0, wrote(9, PARAMETER)), (PARAMETER, 32));
+    }
+
+    /// Without a context only what needs none goes to the host.
+    #[test]
+    fn no_context_is_never_read_through() {
+        let (mut none, mut one): (*mut c_void, *mut c_void) = (null_mut(), std::ptr::dangling_mut());
+        for kind in [GLOBAL_DEBUG, UPSCALE_RATIO, RENDER_SIZE] {
+            let h = header(kind, null_mut());
+            assert_eq!(context_for(&mut none, &h), Some(null_mut()));
+            assert_eq!(context_for(null_mut(), &h), Some(null_mut()));
+            assert_eq!(context_for(&mut one, &h), Some(&raw mut one));
+        }
+        for kind in [0, 2, GET_PROVIDER_VERSION, 0x1_0008, 0x1_000a] {
+            let h = header(kind, null_mut());
+            assert_eq!(context_for(&mut none, &h), None, "{kind:#x}");
+            assert_eq!(context_for(null_mut(), &h), None, "{kind:#x}");
+            assert_eq!(context_for(&mut one, &h), Some(&raw mut one));
+        }
+        assert_eq!(context_for(&mut one, null()), None);
+        // After a refused create, whatever the slot held.
+        // SAFETY: a slot of ours, and none.
+        unsafe {
+            no_context(null_mut());
+            no_context(&mut one);
+        }
+        assert!(!made(&mut one) && !made(null_mut()));
+    }
+
+    /// The offsets are FidelityFX's, inside half a pixel, for any index.
+    #[test]
+    fn a_refused_jitter_offset_is_answered() {
+        assert_eq!(jitter(0, 8), [0.0, 1.0 / 3.0 - 0.5]);
+        assert_eq!(jitter(1, 8)[0], -0.25);
+        assert_eq!(jitter(8, 8), jitter(0, 8));
+        for phases in [0, 1, 8, 72, -1] {
+            for index in [-5, 0, 1, 71, i32::MAX] {
+                assert!(jitter(index, phases).iter().all(|v| v.abs() <= 0.5));
+            }
+        }
+        let (mut x, mut y) = (f32::NAN, f32::NAN);
+        let mut q = JitterOffset { header: header(JITTER_OFFSET, null_mut()), index: 1, phases: 32, x: &mut x, y: &mut y };
+        // SAFETY: a whole query of ours.
+        assert_eq!(unsafe { answer_jitter(&raw mut q.header, |_| PARAMETER) }, PARAMETER);
+        assert_eq!([x, y], jitter(1, 32));
+        // The host's are kept.
+        let ask = |q: *mut Header| {
+            // SAFETY: the query below.
+            unsafe { *(*q.cast::<JitterOffset>()).x = 0.125 };
+            OK
+        };
+        (x, y) = (0.0, 0.0);
+        let mut q = JitterOffset { header: header(JITTER_OFFSET, null_mut()), index: 1, phases: 32, x: &mut x, y: &mut y };
+        // SAFETY: as above.
+        assert_eq!(unsafe { answer_jitter(&raw mut q.header, ask) }, OK);
+        assert_eq!([x, y], [0.125, 0.0]);
     }
 
     /// Without the PC build the title's own DLL serves its imports.

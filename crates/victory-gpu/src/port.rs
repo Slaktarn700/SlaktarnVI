@@ -363,7 +363,7 @@ pub(crate) fn forget(at: usize, len: usize) {
 /// Whether `[at, at + len)` touches ported memory: a quick look at the bounds,
 /// then the regions (with booked cells far apart, the bounds span most of the
 /// title's memory).
-fn touches(at: usize, len: usize) -> bool {
+pub(crate) fn touches(at: usize, len: usize) -> bool {
     let hi = BOUNDS[1].load(Ordering::Relaxed);
     let (at, end) = (at as u64, (at as u64).saturating_add(len as u64));
     hi != 0
