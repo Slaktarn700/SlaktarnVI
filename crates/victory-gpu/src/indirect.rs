@@ -136,7 +136,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        // The counts after the first mean nothing (`one_dim`).
+        bool one = ONE_DIM && g.x > 0;
+        g = uint3(min(g.x, 65535u), one ? 1u : min(g.y, 1u), one ? 1u : min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -292,6 +294,22 @@ pub(crate) fn amd(device: &ID3D12Device) -> bool {
     }
 }
 
+/// Whether an indirect mesh record is its first count alone, run as `(x, 1,
+/// 1)` whatever its other two counts hold (`VICTORY_MESH_ONE_DIM`, on; `0`:
+/// multiplied by them, each at most 1, as before).
+///
+/// The title's mesh programs are one-dimensional, and a direct dispatch of
+/// one has always run so. Most of its indirect records are `(n, 1, 1)`, but
+/// those its terrain tessellation counts itself are `(n, 0, 0)`: multiplied
+/// out they drew nothing, while the depth of the same ground was there, so
+/// beaches and shores were black. After ReTerryDavis/ReVIctory f1654756 (its
+/// author saw the sand in game with it).
+fn one_dim() -> u32 {
+    // (On since run M, 2026-11-29: the user saw the shore's sand and the algae
+    // on the water with it, black before, and no garbage geometry.)
+    u32::from(std::env::var("VICTORY_MESH_ONE_DIM").map_or(true, |v| v != "0"))
+}
+
 /// Whether a record that does not fit in what is left of its list's budget
 /// takes the rest, so that every record after it runs empty too
 /// (`VICTORY_INDIRECT_REST=0`: it takes nothing, and the next one that fits
@@ -305,7 +323,12 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define ONE_DIM {}\n{source}",
+        widest(amd(device)),
+        rest(),
+        one_dim()
+    );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -735,8 +758,8 @@ void main() {
 }
 "#;
 
-    struct WarpHarness {
-        device: ID3D12Device,
+    pub(crate) struct WarpHarness {
+        pub(crate) device: ID3D12Device,
         queue: ID3D12CommandQueue,
         allocator: ID3D12CommandAllocator,
         list: ID3D12GraphicsCommandList,
@@ -766,7 +789,7 @@ void main() {
         }
 
         /// On the software adapter, or the first one (for measurements).
-        fn on(software: bool) -> Option<Self> {
+        pub(crate) fn on(software: bool) -> Option<Self> {
             let turn = warp_turn();
             // SAFETY: plain DXGI query and D3D12 test harness setup.
             unsafe {
@@ -2383,6 +2406,63 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         assert_ne!(clamped_words[21], 0xDEAD_BEEF);
     }
 
+    /// A mesh record is its first count: `(34, 0, 0)`, as the title's terrain
+    /// tessellation leaves them, runs 34 groups, and what is empty stays so.
+    #[test]
+    fn mesh_records_are_one_dimensional() {
+        // (The software adapter, where there is one, and the card: Proton has none.)
+        let ran = [true, false].into_iter().filter_map(WarpHarness::on).map(mesh_records_one).count();
+        eprintln!("mesh records: {ran} adapters");
+        assert!(ran > 0 || std::env::var_os("VICTORY_TEST_ANY_ADAPTER").is_none());
+    }
+
+    fn mesh_records_one(mut warp: WarpHarness) {
+        const KIND_MESH: u32 = 10;
+        const STRIDE: u32 = 32;
+        let records = [[34u32, 0, 0], [0, 0, 0], [5, 1, 1], [7, 9, 0], [0, 1, 1], [u32::MAX; 3]];
+        // (Nothing of a record over the most a dispatch runs.)
+        let want = [[34u32, 1, 1], [0, 0, 0], [5, 1, 1], [7, 1, 1], [0, 1, 1], [0, 0, 0]];
+        let total = u64::from(STRIDE) * records.len() as u64;
+        let (src, src_ptr, _) = warp.shared_buffer(total);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (back, back_ptr, _) = warp.shared_buffer(total);
+        let dst = warp.default_uav(total);
+        // SAFETY: mapped buffers of these sizes; nothing runs.
+        unsafe {
+            std::ptr::write_bytes(src_ptr, 0, total as usize);
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            for (i, record) in records.iter().enumerate() {
+                for (w, word) in record.iter().enumerate() {
+                    src_ptr.cast::<u32>().add(i * 8 + w).write_volatile(*word);
+                }
+            }
+        }
+        assert!(record_clamp_as(
+            &warp.clamp,
+            &warp.list,
+            (&dst, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            (&src, 0),
+            None,
+            (KIND_MESH, STRIDE, records.len() as u32),
+            false,
+        ));
+        // SAFETY: an open list; the records are readable as arguments.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            warp.list.CopyBufferRegion(&back, 0, &dst, 0, total);
+        }
+        warp.submit_and_wait();
+        for (i, want) in want.iter().enumerate() {
+            // SAFETY: the list has run; mapped words.
+            let got = [0, 1, 2].map(|w| unsafe { back_ptr.cast::<u32>().add(i * 8 + w).read_volatile() });
+            assert_eq!(got, *want, "record {i}: {:?}", records[i]);
+        }
+        // Charged for the groups that run: 34, 5 and 7 of them.
+        // SAFETY: as above.
+        assert_eq!(unsafe { budget_ptr.cast::<u32>().read_volatile() }, (34 + 5 + 7) * 128);
+    }
+
     /// WARP D3D12 test proving `BUDGET` saturates without 32-bit unsigned
     /// wraparound across >64 huge indexed-draw records (`count = None`), while
     /// preserving `StartIndexLocation`, `BaseVertexLocation`,
@@ -3154,10 +3234,14 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     /// any kind, sensible or not; they are added to its table after the pass
     /// was recorded; it charges each as often as it is read.
     #[test]
-    fn warp_batch_clamps_as_the_clamp_of_one_does() {
-        let Some(mut warp) = WarpHarness::new() else {
-            return;
-        };
+    fn batch_clamps_as_the_clamp_of_one_does() {
+        // (The software adapter, where there is one, and the card: Proton has none.)
+        let ran = [true, false].into_iter().filter_map(WarpHarness::on).map(batch_clamps_as_one).count();
+        eprintln!("batch clamps: {ran} adapters");
+        assert!(ran > 0 || std::env::var_os("VICTORY_TEST_ANY_ADAPTER").is_none());
+    }
+
+    fn batch_clamps_as_one(mut warp: WarpHarness) {
         let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
         let kinds = [0u32, 1, 2, 10];
         let values = [0u32, 1, 3, 100, 65_535, 65_536, 1 << 20, (1 << 23) - 1, 1 << 23, 1 << 24, (1 << 26) + 1, u32::MAX];

@@ -17,6 +17,8 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
+#[cfg(all(test, windows))]
+mod test_display;
 
 /// The version of what the translator makes, part of the key of every
 /// cached translation (`victory-gpu`'s `shader_cache`): **bump it with any

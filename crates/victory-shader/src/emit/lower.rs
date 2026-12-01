@@ -30,6 +30,11 @@ pub(super) mod intersect;
 #[path = "halves.rs"]
 mod halves;
 
+/// The dust in rooms softened, a child module so it shares the emitter's state.
+#[path = "particles.rs"]
+mod particles;
+pub(super) use particles::lower_container;
+
 /// Descriptor loads whose dwords the code reads as numbers (sizes rebuilt
 /// from the host view's), a child module so it shares the emitter's state.
 #[path = "descriptor_data.rs"]
@@ -136,10 +141,16 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    lower_with_particles(parts, counted, None)
+}
+
+fn lower_with_particles(parts: &Parts, counted: bool, knee: Option<f32>) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     let mut lanes = HashMap::new();
     loop {
-        match Lower::new(parts, &bad, &lanes).run(counted) {
+        let mut lower = Lower::new(parts, &bad, &lanes);
+        lower.particle_knee = knee;
+        match lower.run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -504,6 +515,13 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// The light the program's small particles are softened above
+    /// ([`lower_container`]), and how small each is.
+    particle_knee: Option<f32>,
+    small_particle_weight: Option<V>,
+    /// The source-light export and its scale, for the paired transmission
+    /// export in the same block.
+    particle_source_scale: Option<(usize, V)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// Loop headers whose back edge only counts: their limit is kept at an exit branch every
@@ -2432,6 +2450,9 @@ impl<'a> Lower<'a> {
             sections: HashMap::new(),
             section_out: HashSet::new(),
             code_table: None,
+            particle_knee: None,
+            small_particle_weight: None,
+            particle_source_scale: None,
             counters: HashMap::new(),
             abort: None,
             counted_only: HashSet::new(),
@@ -3317,6 +3338,9 @@ impl<'a> Lower<'a> {
                 },
             };
             self.vals.insert(v, val);
+        }
+        if self.particle_knee.is_some() {
+            self.small_particle_weight = Some(self.particle_footprint().map_err(|why| unsupported(0, why))?);
         }
         Ok(())
     }
@@ -13340,6 +13364,7 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        let particle = self.particle_export(b, e)?;
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -13373,6 +13398,7 @@ impl<'a> Lower<'a> {
                 _ => (".i32", x),
             };
             let x = if target { self.nan_guard(x) } else { x };
+            let x = if col < 3 && suffix == ".f32" { self.particle_value(particle, x) } else { x };
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),

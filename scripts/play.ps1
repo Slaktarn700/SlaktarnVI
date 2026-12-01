@@ -8,6 +8,7 @@
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
+# What the program says goes to logs\valhalla-<time>.log as well (send it with a report, after reading it).
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
     [Parameter(Mandatory)][string]$Exe,
@@ -27,7 +28,13 @@ $settings = @{
     VICTORY_FRAME_INTERVAL_MS = '16.667'; VICTORY_PIPELINE_WAIT_MS = '30'
 }
 # Characters stretched to a point without it (the title writes skinning constants after it sends).
-if (-not $Safe) { $settings.VICTORY_CARD_STEPS_LEARN = '1' }
+$settings.VICTORY_CARD_STEPS_LEARN = '1'
+# These were measured on AMD cards only; on others the runtime's own ways.
+$cards = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+if ($cards -and -not ($cards -match 'AMD|Radeon')) {
+    'VICTORY_PORT_CONSTANTS', 'VICTORY_PORT_PRIVATE', 'VICTORY_PORT_CBV', 'VICTORY_CARD_AWAKE' | ForEach-Object { $settings.Remove($_) }
+    Write-Host "No AMD card found ($($cards -join ', ')): this fork is tuned and tested on AMD cards only."
+}
 if ($S70) {
     if (-not $FidelityFX -or -not (Test-Path (Join-Path $FidelityFX 'amd_fidelityfx_upscaler_dx12.dll'))) {
         Write-Host "-S70 needs -FidelityFX <folder with amd_fidelityfx_upscaler_dx12.dll>."; exit 1
@@ -50,7 +57,12 @@ $victory = @("target\$Build", "target\x86_64-pc-windows-msvc\$Build") |
     Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $victory) { Write-Host "No valhalla.exe under target\$Build. Build it first (README.md)."; exit 1 }
 $series = if ($S70) { @('--console', 'series-x') } else { @() }
-if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
+if (-not (Test-Path $Exe -PathType Leaf)) { Write-Host "No file $Exe. -Exe is the path of your own copy's executable."; exit 1 }
+# The release build has no other chance to say why it stops: without shader model 5.1 every pass of ours fails.
+$compiler = Join-Path (Split-Path $victory) 'd3dcompiler_47.dll'
+if ((Test-Path $compiler) -and (Get-Item $compiler).VersionInfo.FileVersion -like '6.3.*') {
+    Write-Host "The d3dcompiler_47.dll beside valhalla.exe is the old 6.3 one many games ship: the world would be black. Remove it (Windows has its own)."; exit 1
+}
 # (Other settings left over in this window go; where your files are stays.)
 $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR'
 $inherited = @(Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths })
@@ -64,4 +76,25 @@ if ($discarded) {
 }
 $Exe = (Resolve-Path $Exe).Path
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
-try { & $victory run $Exe --execute @series } finally { Pop-Location }
+$logs = Join-Path (Get-Location) 'logs'
+New-Item -ItemType Directory -Force $logs | Out-Null
+$log = Join-Path $logs ("valhalla-{0:yyyy-MM-dd-HHmmss}.log" -f (Get-Date))
+$writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false))
+$writer.AutoFlush = $true
+$writer.WriteLine("Windows $([Environment]::OSVersion.Version), $($cards -join ', '); $victory")
+$settings.GetEnumerator() | Sort-Object Name | ForEach-Object { $writer.WriteLine("$($_.Name)=$($_.Value)") }
+Write-Host "Log: $log"
+# (Lines the program writes as errors are lines like any other here.)
+try {
+    & $victory run $Exe --execute @series 2>&1 | ForEach-Object {
+        $line = "$_" -replace '\x1b\[[0-9;]*m', ''
+        $writer.WriteLine($line)
+        $line
+    }
+} finally {
+    $code = $LASTEXITCODE
+    $writer.WriteLine("exit $code")
+    $writer.Dispose()
+    if ($code) { Write-Host "Ended with code $code. The log: $log" }
+    Pop-Location
+}

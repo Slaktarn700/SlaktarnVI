@@ -214,6 +214,7 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
     TAKEN[0].fetch_add(n, Relaxed);
     TAKEN[1].fetch_add(1, Relaxed);
     TAKEN[2].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    TAKEN[3].fetch_add(runs.len() as u64, Relaxed);
     Some(runs)
 }
 
@@ -626,8 +627,8 @@ fn mark_slot(slot: usize) {
 
 /// Our own calls' marks since the last line.
 static MARKED_BY_US: AtomicU64 = AtomicU64::new(0);
-/// Since the last line: slots taken, takings, nanoseconds taking.
-static TAKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Since the last line: slots taken, takings, nanoseconds taking, runs of slots.
+static TAKEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Since the last line, of the fallback: pages looked at whole, view records
 /// no mark told of, other records changed (not views), view records told and
 /// not taken yet; nanoseconds.
@@ -645,7 +646,7 @@ pub(crate) fn line(frames: f64) {
     if !on() {
         return;
     }
-    let [taken, takings, ns] = [0, 1, 2].map(|i| TAKEN[i].swap(0, Relaxed));
+    let [taken, takings, ns, runs] = [0, 1, 2, 3].map(|i| TAKEN[i].swap(0, Relaxed));
     let ours = MARKED_BY_US.swap(0, Relaxed);
     let [pages, missed, other, pending, check_ns, tabled] = [0, 1, 2, 3, 4, 5].map(|i| CHECKED[i].swap(0, Relaxed));
     let copies = [0, 1].map(|i| COPIES[i].swap(0, Relaxed));
@@ -664,7 +665,7 @@ pub(crate) fn line(frames: f64) {
         v.iter().take(6).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", ")
     };
     tracing::info!(
-        "renderer port 2 (VICTORY_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
+        "renderer port 2 (VICTORY_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking, {:.0} runs of slots; \
          of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked; its own memcpy's table copies {:.0}, {:.0} slots they marked; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.0} other records changed, {:.1} told and not taken yet, {:.2} ms; \
          since the start: {} slots told ({} by our calls), {} pages looked at, {} view records missed; their writers: {}",
         taken as f64 / frames,
@@ -672,6 +673,7 @@ pub(crate) fn line(frames: f64) {
         IMAGE[2].load(Relaxed),
         takings as f64 / frames,
         ns as f64 / 1e6 / frames,
+        runs as f64 / frames,
         copies[0] as f64 / frames,
         copies[1] as f64 / frames,
         title_copies[0] as f64 / frames,
@@ -783,8 +785,11 @@ mod tests {
         store(999);
         mark(start - 32);
         mark(start + 1000 * 32);
+        let counted = || [0, 3].map(|i| TAKEN[i].load(Relaxed));
+        let before = counted();
         assert_eq!(take(start).unwrap(), [(5, 2), (300, 1), (999, 1)]);
         assert_eq!(take(start).unwrap(), []);
+        assert_eq!(counted(), [before[0] + 4, before[1] + 3], "slots, runs");
         assert!(take(start + 32).is_none());
         let_go(start);
         mark(start + 5 * 32);

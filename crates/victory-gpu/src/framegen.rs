@@ -30,7 +30,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
-    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, ID3D12CommandQueue, ID3D12Device, ID3D12Resource,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
@@ -40,6 +40,8 @@ use crate::host::HostList;
 use crate::resource::HostTexture;
 
 pub(crate) mod camera;
+pub(crate) mod depth;
+pub(crate) mod inputs;
 
 const DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
 const OK: u32 = 0;
@@ -216,6 +218,7 @@ impl PacingTuning {
 /// Whether the proxy's threads wait on fence events instead of spinning
 /// (`VICTORY_FG_FENCE_WAIT=1`; off by default until measured; A/B-able).
 fn fence_waits() -> bool {
+    #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_FG_FENCE_WAIT") {
         return on;
     }
@@ -425,6 +428,11 @@ pub(crate) fn enabled() -> bool {
     API.get().is_some()
 }
 
+/// Whether the title's camera is looked for at its velocity pass.
+pub(crate) fn camera_wanted() -> bool {
+    enabled() && (ml_enabled() || depth::on())
+}
+
 pub(crate) fn ml_enabled() -> bool {
     api().is_some_and(|api| api.legacy_providers.is_none())
 }
@@ -454,31 +462,136 @@ static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
 static OVERWRITTEN: AtomicU64 = AtomicU64::new(0);
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 static GENERATED_FOR: AtomicU64 = AtomicU64::new(0);
+static CAMERAS: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
 static WAITED_US: AtomicU64 = AtomicU64::new(0);
 /// Presents whose HUD-less colour was the frame before the UI layer.
 static BEFORE_UI_USED: AtomicU64 = AtomicU64::new(0);
 /// Presents the title's UI layer went to the proxy with.
 static UI_LAYERS: AtomicU64 = AtomicU64::new(0);
+/// Presents without generated frames whose UI had been left out for them.
+static UI_LOST: AtomicU64 = AtomicU64::new(0);
+/// Presents that found more than one UI layer copy submitted: the next
+/// frame's was submitted before its present, or a frame has two.
+static UI_EARLY: AtomicU64 = AtomicU64::new(0);
 /// Frames the proxy put on the screen since the start, generated ones too
 /// (the stats panel's final frame rate).
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 
-/// The title's frame before its UI layer (see [`keep_before_ui`]): the
-/// texture, its size, whether it was ever copied into (else it is still in
-/// the copy-destination state it was made in), and the copies in lists that
-/// no present has taken yet. Counted, not marked: the title records the next
+/// A copy of ours of a texture of the title's, made each frame: the texture,
+/// its size, whether it was ever copied into (else it is still in the
+/// copy-destination state it was made in), and the copies in lists that no
+/// present has taken yet. Counted, not marked: the title records the next
 /// frame's UI draw before this frame is presented, and a mark taken by the
 /// present before left every fourth present without one (it then fell back to
 /// the buffer with the text in it, and the text shook).
-struct BeforeUi {
+struct Layer {
     texture: ID3D12Resource,
     size: [u32; 2],
     used: bool,
-    pending: u32,
+    ahead: Ahead,
 }
 
-static BEFORE_UI: Mutex<Option<BeforeUi>> = Mutex::new(None);
+/// The copies in lists that no present has taken yet (at most two ahead: a
+/// frame drawn without the UI layer leaves none), and how many of them were
+/// submitted and met by no present. A present takes one, or drops one
+/// ([`ui_drop`]): that the next frame's is submitted after it is not proven
+/// ([`UI_EARLY`] counts).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Ahead {
+    pending: u32,
+    sent: u32,
+}
+
+impl Ahead {
+    fn recorded(&mut self) {
+        self.pending = (self.pending + 1).min(2);
+    }
+
+    fn submitted(&mut self) {
+        self.sent = (self.sent + 1).min(self.pending);
+    }
+
+    /// A present that frames are generated for takes one, if there is one.
+    fn take(&mut self) -> bool {
+        let some = self.pending > 0;
+        self.pending -= u32::from(some);
+        self.sent = self.sent.saturating_sub(1);
+        some
+    }
+
+    /// A present without generated frames: whether a copy was submitted for
+    /// it. With `drop` it is dropped, as it is of no use to a later present
+    /// (it would lay an old UI over its frame); one submitted after it, or
+    /// recorded ahead, is. Without, it is left to a later present.
+    fn pass(&mut self, drop: bool) -> bool {
+        let one = u32::from(self.sent > 0);
+        self.sent -= one;
+        if drop {
+            self.pending -= one;
+        }
+        one > 0
+    }
+}
+
+/// Whether a present without generated frames drops the layer copies
+/// submitted for it and takes back what it registered (`VICTORY_FG_UI_DROP=1`,
+/// or as an A/B switch; off by default: the order it rests on is not proven).
+/// Off, they stay for a later present. The counters count either way.
+fn ui_drop() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_FG_UI_DROP") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| asks_ui_drop(std::env::var_os("VICTORY_FG_UI_DROP").as_deref()))
+}
+
+fn asks_ui_drop(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// The title's frame before its UI layer (see [`keep_before_ui`]).
+static BEFORE_UI: Mutex<Option<Layer>> = Mutex::new(None);
+
+/// Copies `from` (an RGBA8 host texture of `size`) as it is in `list` into
+/// `kept`'s texture, left in `read`; counted as submitted when `list` is.
+/// False if there is no texture.
+fn copy_layer(
+    kept: &'static Mutex<Option<Layer>>,
+    read: D3D12_RESOURCE_STATES,
+    device: &ID3D12Device,
+    list: &HostList,
+    from: &ID3D12Resource,
+    size: [u32; 2],
+) -> bool {
+    use crate::host::transition;
+    let mut layer = kept.lock().unwrap_or_else(|e| e.into_inner());
+    if layer.as_ref().is_none_or(|k| k.size != size) {
+        let Some(texture) = hudless_texture(device, size) else { return false };
+        *layer = Some(Layer { texture, size, used: false, ahead: Ahead::default() });
+    }
+    let Some(k) = layer.as_mut() else { return false };
+    // SAFETY: an open list; both live and of one size and format.
+    unsafe {
+        if std::mem::replace(&mut k.used, true) {
+            list.list.ResourceBarrier(&[transition(&k.texture, read, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        }
+        list.list.CopyResource(&k.texture, from);
+        list.list.ResourceBarrier(&[transition(&k.texture, D3D12_RESOURCE_STATE_COPY_DEST, read)]);
+    }
+    list.keep(&k.texture);
+    k.ahead.recorded();
+    // The list keeps the texture: no other has its address until its reset.
+    let copied = k.texture.as_raw() as usize;
+    list.defer_host(move || {
+        let mut layer = kept.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = layer.as_mut().filter(|k| k.texture.as_raw() as usize == copied) {
+            k.ahead.submitted();
+        }
+    });
+    true
+}
 
 /// At a draw that lays the title's UI layer over its finished frame (a
 /// pipeline that blends premultiplied colour over an RGBA8 target, one
@@ -490,7 +603,6 @@ static BEFORE_UI: Mutex<Option<BeforeUi>> = Mutex::new(None);
 /// does: the present that reads it runs on the queue after this list, and
 /// the next frame's copy after that present.
 pub(crate) fn keep_before_ui(device: &ID3D12Device, list: &HostList, target: &ID3D12Resource) {
-    use crate::host::transition;
     if !enabled() {
         return;
     }
@@ -500,33 +612,7 @@ pub(crate) fn keep_before_ui(device: &ID3D12Device, list: &HostList, target: &ID
         return;
     }
     let size = [desc.Width as u32, desc.Height];
-    let mut kept = BEFORE_UI.lock().unwrap_or_else(|e| e.into_inner());
-    if kept.as_ref().is_none_or(|k| k.size != size) {
-        let Some(texture) = hudless_texture(device, size) else { return };
-        *kept = Some(BeforeUi { texture, size, used: false, pending: 0 });
-    }
-    let Some(k) = kept.as_mut() else { return };
-    let mut before = Vec::new();
-    if !k.used {
-        k.used = true;
-    } else {
-        before.push(transition(&k.texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST));
-    }
-    // SAFETY: an open list; both live and of one size and format.
-    unsafe {
-        if !before.is_empty() {
-            list.list.ResourceBarrier(&before);
-        }
-        list.list.CopyResource(&k.texture, target);
-        list.list.ResourceBarrier(&[transition(
-            &k.texture,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-        )]);
-    }
-    list.keep(&k.texture);
-    // (At most two ahead: a frame drawn without the UI layer leaves none.)
-    k.pending = (k.pending + 1).min(2);
+    copy_layer(&BEFORE_UI, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, device, list, target, size);
 }
 
 /// Whether frame generation runs for the coming presents (the presenter
@@ -537,17 +623,10 @@ static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// Whether the proxy was last told to wait on fence events ([`fence_waits`]).
 static PACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The title's UI layer for the proxy swap chain (`VICTORY_FG_UI_LAYER=0`:
-/// not, the frame before the UI as HUD-less colour only): our copy of it,
-/// its size, whether it was ever copied into, the copies no present took.
-struct UiLayer {
-    texture: ID3D12Resource,
-    size: [u32; 2],
-    used: bool,
-    pending: u32,
-}
-
-static UI_LAYER: Mutex<Option<UiLayer>> = Mutex::new(None);
+/// Our copy of the title's UI layer for the proxy swap chain
+/// (`VICTORY_FG_UI_LAYER=0`: not, the frame before the UI as HUD-less colour
+/// only).
+static UI_LAYER: Mutex<Option<Layer>> = Mutex::new(None);
 
 fn ui_layer_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -562,7 +641,6 @@ fn ui_layer_on() -> bool {
 /// the text shook. False (the title draws it) when frame generation does
 /// not run, or the layer is not of the frame's size and format.
 pub(crate) fn keep_ui_layer(device: &ID3D12Device, list: &HostList, layer: &ID3D12Resource, frame_size: [u32; 2]) -> bool {
-    use crate::host::transition;
     if !enabled() || !ui_layer_on() || !ARMED.load(Ordering::Acquire) {
         return false;
     }
@@ -572,64 +650,63 @@ pub(crate) fn keep_ui_layer(device: &ID3D12Device, list: &HostList, layer: &ID3D
     if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM || desc.SampleDesc.Count != 1 || size != frame_size {
         return false;
     }
-    let mut kept = UI_LAYER.lock().unwrap_or_else(|e| e.into_inner());
-    if kept.as_ref().is_none_or(|k| k.size != size) {
-        let Some(texture) = hudless_texture(device, size) else { return false };
-        *kept = Some(UiLayer { texture, size, used: false, pending: 0 });
-    }
-    let Some(k) = kept.as_mut() else { return false };
-    // SAFETY: an open list; both live and of one size and format.
-    unsafe {
-        if k.used {
-            list.list.ResourceBarrier(&[transition(&k.texture, UI_READ, D3D12_RESOURCE_STATE_COPY_DEST)]);
-        }
-        list.list.CopyResource(&k.texture, layer);
-        list.list.ResourceBarrier(&[transition(&k.texture, D3D12_RESOURCE_STATE_COPY_DEST, UI_READ)]);
-    }
-    k.used = true;
-    list.keep(&k.texture);
-    k.pending = (k.pending + 1).min(2);
-    true
+    copy_layer(&UI_LAYER, UI_READ, device, list, layer, size)
 }
 
 /// The state our UI layer copy is read in (by the proxy's composition).
-const UI_READ: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES =
-    windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES(
+const UI_READ: D3D12_RESOURCE_STATES =
+    D3D12_RESOURCE_STATES(
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
             | windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
     );
 
-/// The UI layer copy for this present, if one of `size` is in a list no
-/// present took (one is taken).
-fn take_ui_layer(size: [u32; 2]) -> Option<ID3D12Resource> {
-    let mut kept = UI_LAYER.lock().unwrap_or_else(|e| e.into_inner());
-    let k = kept.as_mut()?;
-    if k.pending == 0 || k.size != size {
-        return None;
+/// The copy for this present, if one of `size` is in a list no present took
+/// (one is taken), and whether one of another size was submitted for it
+/// (dropped with `drop`: [`Ahead::pass`]).
+fn take_layer(kept: &Mutex<Option<Layer>>, size: [u32; 2], drop: bool) -> (Option<ID3D12Resource>, bool) {
+    let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(k) = kept.as_mut() else { return (None, false) };
+    if k.size != size {
+        return (None, k.ahead.pass(drop));
     }
-    k.pending -= 1;
-    Some(k.texture.clone())
+    (k.ahead.take().then(|| k.texture.clone()), false)
+}
+
+fn take_ui_layer(size: [u32; 2], drop: bool) -> Option<ID3D12Resource> {
+    count_early();
+    let (texture, lost) = take_layer(&UI_LAYER, size, drop);
+    UI_LOST.fetch_add(u64::from(lost), Ordering::Relaxed);
+    texture
+}
+
+/// Counts into [`UI_EARLY`].
+fn count_early() {
+    let early = UI_LAYER.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| k.ahead.sent > 1);
+    UI_EARLY.fetch_add(u64::from(early), Ordering::Relaxed);
 }
 
 /// The UI layer copy the next present will take ([`take_ui_layer`]), and
 /// the state it is in between lists: for the panel, drawn onto it so the
 /// layer does not cover it.
-pub(crate) fn ui_layer_ahead(size: [u32; 2]) -> Option<(ID3D12Resource, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES)> {
+pub(crate) fn ui_layer_ahead(size: [u32; 2]) -> Option<(ID3D12Resource, D3D12_RESOURCE_STATES)> {
     let kept = UI_LAYER.lock().unwrap_or_else(|e| e.into_inner());
     let k = kept.as_ref()?;
-    (k.pending > 0 && k.size == size).then(|| (k.texture.clone(), UI_READ))
+    (k.ahead.pending > 0 && k.size == size).then(|| (k.texture.clone(), UI_READ))
 }
 
-/// The frame before the UI layer for this present, if a copy of it of
-/// `size` is in a list no present took (one is taken).
-fn take_before_ui(size: [u32; 2]) -> Option<ID3D12Resource> {
-    let mut kept = BEFORE_UI.lock().unwrap_or_else(|e| e.into_inner());
-    let k = kept.as_mut()?;
-    if k.pending == 0 || k.size != size {
-        return None;
+fn take_before_ui(size: [u32; 2], drop: bool) -> Option<ID3D12Resource> {
+    take_layer(&BEFORE_UI, size, drop).0
+}
+
+/// A present without generated frames: what it would have taken is dropped
+/// with `drop`, else left ([`Ahead::pass`]). Whether its UI was left out of its frame: it is shown
+/// without.
+fn pass_layers(drop: bool) -> bool {
+    count_early();
+    if let Some(k) = BEFORE_UI.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        k.ahead.pass(drop);
     }
-    k.pending -= 1;
-    Some(k.texture.clone())
+    UI_LAYER.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(|k| k.ahead.pass(drop))
 }
 
 /// [`SHOWN`].
@@ -647,10 +724,33 @@ fn wait_queued(proxy: &Context) -> u32 {
 
 /// At an upscale recorded into `list`: its inputs feed the next present
 /// once the list is submitted (the present runs after it on the queue).
+/// `depth` and `motion` of `inputs` are the title's textures; with
+/// [`inputs::kept`] the generator gets copies of them made here in `list`.
 pub(crate) fn record(list: &HostList, inputs: Inputs) {
+    record_as(list, inputs, inputs::kept());
+}
+
+fn record_as(list: &HostList, mut inputs: Inputs, keep: bool) {
+    let sources = [inputs.depth.clone(), inputs.motion.clone()];
+    if keep {
+        let mut pool = inputs::POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let pair = crate::host::host().and_then(|h| pool.keep(&h.device, list, &sources[0], &sources[1]));
+        drop(pool);
+        if let Some([depth, motion]) = pair {
+            (inputs.depth, inputs.motion) = (depth, motion);
+            inputs::KEPT.fetch_add(1, Ordering::Relaxed);
+        } else {
+            inputs::NOT_KEPT.fetch_add(1, Ordering::Relaxed);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!("FidelityFX frame generation: an upscale's depth and motion were not kept; the title's textures are read at the present (inputs_not_kept counts, said once)");
+            });
+        }
+    }
     list.defer_host(move || {
+        inputs::watch(sources.clone());
         let mut submitted = inputs.clone();
-        if ml_enabled() {
+        if camera_wanted() {
             submitted.pose = camera::take_matching(submitted.frame.render, submitted.frame.jitter);
         }
         if SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).replace(submitted).is_some() {
@@ -660,6 +760,7 @@ pub(crate) fn record(list: &HostList, inputs: Inputs) {
 }
 
 fn take_inputs() -> Option<Inputs> {
+    inputs::presenting();
     SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
@@ -748,6 +849,17 @@ struct Generator {
     error: AtomicU32,
 }
 
+/// `FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW`.
+const DRAW_DEBUG_VIEW: u32 = 1 << 2;
+
+/// `VICTORY_FG_DEBUG_VIEW=1`: each generated frame is the generator's own
+/// view of what it was given (motion, depth priority, what it takes to have
+/// been covered), for looking into its pictures.
+fn debug_view() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FG_DEBUG_VIEW").is_some_and(|v| v == "1"))
+}
+
 /// The proxy's call during Present: generate the frames.
 unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
     // SAFETY: the configured callback gets our boxed generator and a live
@@ -792,6 +904,14 @@ pub(crate) struct Presentation {
     shown_count: u32,
     /// The proxy has a UI resource ([`keep_ui_layer`]).
     ui_registered: bool,
+    /// [`ui_drop`]; the tests' own.
+    ui_drop: fn() -> bool,
+    /// The title's frame times and the time between presents since the last
+    /// report, and the last present.
+    title_ms: inputs::Span,
+    present_ms: inputs::Span,
+    last_prepare: Option<std::time::Instant>,
+    depth_before: depth::Before,
 }
 
 impl Presentation {
@@ -857,17 +977,17 @@ impl Presentation {
         PACED.store(waits, Ordering::Relaxed);
         Some((
             swap_chain,
-            Self { api, generator_provider: providers.generator, proxy, generator: None, key: None, armed: false, next_id: 0, continuous: 0, last_frame: 0, base_presents: 0, logged: false, missing_camera_warning: camera::MissingCameraWarning::default(), hudless: None, hudless_kept: false, before_ui: None, shown_count: 0, ui_registered: false },
+            Self { api, generator_provider: providers.generator, proxy, generator: None, key: None, armed: false, next_id: 0, continuous: 0, last_frame: 0, base_presents: 0, logged: false, missing_camera_warning: camera::MissingCameraWarning::default(), hudless: None, hudless_kept: false, before_ui: None, shown_count: 0, ui_registered: false, ui_drop, title_ms: inputs::Span::new(), present_ms: inputs::Span::new(), last_prepare: None, depth_before: depth::Before::default() },
         ))
     }
 
     /// Frame generation off for the coming presents (another size, or no
     /// upscaled frame): waits for the proxy's queued frames.
     pub(crate) fn disable(&mut self, chain: &IDXGISwapChain3) {
-        if !self.armed {
+        if !self.armed && !(self.ui_registered && (self.ui_drop)()) {
             return;
         }
-        if let Some(g) = &self.generator {
+        if let Some(g) = self.generator.as_ref().filter(|_| self.armed) {
             let code = g.context.configure(&mut self.config(chain, false, [0; 2]));
             if code != OK {
                 tracing::warn!(code, "FidelityFX frame generation: not switched off");
@@ -880,6 +1000,20 @@ impl Presentation {
         }
         self.armed = false;
         ARMED.store(false, Ordering::Release);
+    }
+
+    /// A present without generated frames, by what it was given: false.
+    fn not_generated(&mut self, chain: &IDXGISwapChain3) -> bool {
+        let lost = pass_layers((self.ui_drop)());
+        self.without(chain, lost)
+    }
+
+    /// As [`Presentation::not_generated`], the layers already taken; `lost`:
+    /// its UI was left out of its frame.
+    fn without(&mut self, chain: &IDXGISwapChain3, lost: bool) -> bool {
+        UI_LOST.fetch_add(u64::from(lost), Ordering::Relaxed);
+        self.disable(chain);
+        false
     }
 
     fn config(&self, chain: &IDXGISwapChain3, armed: bool, display: [u32; 2]) -> Configure {
@@ -906,7 +1040,7 @@ impl Presentation {
                 },
                 _ => Resource { resource: null_mut(), description: [0; 8], state: 0 },
             },
-            flags: 0,
+            flags: if debug_view() { DRAW_DEBUG_VIEW } else { 0 },
             only_generated: false,
             rect: [0, 0, display[0] as i32, display[1] as i32],
             id: self.next_id,
@@ -957,6 +1091,10 @@ impl Presentation {
         display: [u32; 2],
         frame: u64,
     ) -> bool {
+        let now = std::time::Instant::now();
+        if let Some(last) = self.last_prepare.replace(now) {
+            self.present_ms.add((now - last).as_secs_f32() * 1e3);
+        }
         if frame.is_multiple_of(300) {
             let take = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
             tracing::info!(
@@ -968,23 +1106,32 @@ impl Presentation {
                 waited_ms = take(&WAITED_US) / 1000,
                 before_ui = take(&BEFORE_UI_USED),
                 ui_layers = take(&UI_LAYERS),
+                ui_lost = take(&UI_LOST),
+                ui_early = take(&UI_EARLY),
+                cameras = take(&CAMERAS),
+                depth_seen_stands_moved = ?depth::counted(),
+                inputs_named_later = take(&inputs::NAMED),
+                inputs_bound_for_writing_later = take(&inputs::BOUND),
+                inputs_kept = take(&inputs::KEPT),
+                inputs_not_kept = take(&inputs::NOT_KEPT),
+                title_frame_ms = ?self.title_ms.take(),
+                present_ms = ?self.present_ms.take(),
                 "FidelityFX frame generation: presents since the last report"
             );
         }
         // `VICTORY_AB=<s>,VICTORY_FIDELITYFX_FRAMEGEN`: generation off in
         // the A phases (the proxy still presents), for its cost in one run.
+        #[cfg(feature = "diagnostics")]
         if crate::ab::pick("VICTORY_FIDELITYFX_FRAMEGEN") == Some(false) {
             let _ = take_inputs();
-            self.disable(chain);
-            return false;
+            return self.not_generated(chain);
         }
-        if ml_enabled() {
+        if camera_wanted() {
             camera::clear();
         }
         let Some(input) = take_inputs().filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d)) else {
             WITHOUT.fetch_add(1, Ordering::Relaxed);
-            self.disable(chain);
-            return false;
+            return self.not_generated(chain);
         };
         let pose = if ml_enabled() {
             if self.missing_camera_warning.observe(input.pose.is_some()) {
@@ -995,8 +1142,7 @@ impl Presentation {
             }
             let Some(pose) = input.pose else {
                 tracing::debug!(frame, "FidelityFX frame generation: no camera matching this upscale");
-                self.disable(chain);
-                return false;
+                return self.not_generated(chain);
             };
             pose
         } else {
@@ -1007,18 +1153,21 @@ impl Presentation {
         if self.key != Some(key) {
             self.renew(chain, device, key);
         }
-        self.before_ui = take_before_ui(display);
+        let drop = (self.ui_drop)();
+        if drop && self.generator.is_none() {
+            return self.not_generated(chain);
+        }
+        self.before_ui = take_before_ui(display, drop);
         if let Some(texture) = &self.before_ui {
             list.keep(texture);
             BEFORE_UI_USED.fetch_add(1, Ordering::Relaxed);
         }
         // The title's UI layer, laid over every frame the proxy shows; none
         // when this frame drew its own (frame generation was not armed).
-        let ui = take_ui_layer(display);
+        let ui = take_ui_layer(display, drop);
         if ui.is_some() || self.ui_registered {
             if let Some(texture) = &ui {
                 list.keep(texture);
-                UI_LAYERS.fetch_add(1, Ordering::Relaxed);
             }
             let code = self.proxy.register_ui(ui.as_ref(), display);
             if code != OK {
@@ -1026,16 +1175,19 @@ impl Presentation {
             }
             self.ui_registered = ui.is_some();
         }
-        let Some(g) = &self.generator else { return false };
+        let Some(g) = &self.generator else {
+            UI_LOST.fetch_add(u64::from(ui.is_some()), Ordering::Relaxed);
+            return false;
+        };
         let code = g.context.configure(&mut self.config(chain, true, display));
         if code != OK {
             tracing::warn!(code, "FidelityFX frame generation: configure failed");
-            self.disable(chain);
-            return false;
+            return self.without(chain, ui.is_some());
         }
+        self.title_ms.add(input.frame.frame_time_ms);
         let reset = input.frame.reset || !self.armed || self.last_frame + 1 != frame;
         let mut barriers = Vec::new();
-        let depth = read(list, &input.depth, input.frame.depth_desc, &mut barriers);
+        let mut depth = read(list, &input.depth, input.frame.depth_desc, &mut barriers);
         let motion = read(list, &input.motion, input.frame.motion_desc, &mut barriers);
         if !barriers.is_empty() {
             // SAFETY: an open list and textures the inputs hold.
@@ -1043,6 +1195,13 @@ impl Presentation {
         }
         list.keep(&input.depth.texture);
         list.keep(&input.motion.texture);
+        // The depth as it was a frame ago, where the camera left it behind.
+        if depth::on() {
+            CAMERAS.fetch_add(u64::from(input.pose.is_some()), Ordering::Relaxed);
+            if let Some(texture) = self.depth_before.record(device, list, [&input.depth, &input.motion], &input.frame, input.pose, reset) {
+                depth.resource = texture.as_raw();
+            }
+        }
         let mut prepare = Prepare {
             header: header(PREPARE),
             id: self.next_id,
@@ -1066,17 +1225,17 @@ impl Presentation {
         let code = g.context.dispatch(&mut prepare.header);
         if code != OK {
             tracing::warn!(code, "FidelityFX frame generation: prepare failed");
-            self.disable(chain);
-            return false;
+            return self.without(chain, ui.is_some());
         }
         self.last_frame = frame;
         self.next_id += 1;
         self.continuous += u64::from(!reset);
+        UI_LAYERS.fetch_add(u64::from(ui.is_some()), Ordering::Relaxed);
         GENERATED_FOR.fetch_add(1, Ordering::Relaxed);
         RESETS.fetch_add(u64::from(reset), Ordering::Relaxed);
         if self.next_id == 1 {
             let screen = display;
-            tracing::info!(frame, render = ?input.frame.render, ?screen, camera_pose = ml_enabled(), hudless = self.hudless_kept, depth = ?input.frame.depth_desc, "FidelityFX frame generation: first upscaled frame's depth and motion given to it");
+            tracing::info!(frame, render = ?input.frame.render, ?screen, camera_pose = ml_enabled(), hudless = self.hudless_kept, depth = ?input.frame.depth_desc, motion = ?input.frame.motion_desc, host = ?[&input.depth, &input.motion].map(|t| host_format(t)), motion_scale = ?input.frame.motion_scale, jitter = ?input.frame.jitter, camera = ?input.frame.camera, flags = input.frame.flags, "FidelityFX frame generation: first upscaled frame's depth and motion given to it");
         }
         true
     }
@@ -1192,6 +1351,12 @@ fn hudless_texture(device: &ID3D12Device, size: [u32; 2]) -> Option<ID3D12Resour
     }
 }
 
+/// A host texture's format (for the log).
+fn host_format(t: &HostTexture) -> i32 {
+    // SAFETY: a live texture.
+    unsafe { t.texture.GetDesc() }.Format.0
+}
+
 /// `copy` as frame generation reads it (compute read), moved there in
 /// `list` (`barriers` gets the transition, if any).
 fn read(list: &HostList, copy: &Arc<HostTexture>, description: [u32; 8], barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) -> Resource {
@@ -1200,7 +1365,7 @@ fn read(list: &HostList, copy: &Arc<HostTexture>, description: [u32; 8], barrier
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1208,6 +1373,333 @@ mod tests {
         let dir = std::env::temp_dir().join("victory-no-framegen");
         let _ = std::fs::create_dir_all(&dir);
         assert!(load(&dir, false).unwrap_err().contains(DLL));
+    }
+
+    /// The UI layer copies of frames: recorded, submitted, presented.
+    #[test]
+    fn a_present_without_generation_leaves_no_ui_to_a_later_one() {
+        // Left out for a frame that has no upscale: not laid over a later
+        // frame that drew its own.
+        let mut ahead = Ahead::default();
+        ahead.recorded();
+        ahead.submitted();
+        assert!(ahead.pass(true), "its UI is lost");
+        assert!(!ahead.take(), "the later frame has no layer");
+        // The next frame's copy, recorded before that present, is its own.
+        let mut ahead = Ahead::default();
+        ahead.recorded();
+        ahead.submitted();
+        ahead.recorded();
+        ahead.pass(true);
+        ahead.submitted();
+        assert!(ahead.take());
+        assert!(!ahead.take());
+        // A frame with no copy of its own leaves one recorded ahead alone.
+        let mut ahead = Ahead::default();
+        ahead.recorded();
+        assert!(!ahead.pass(true));
+        ahead.submitted();
+        assert!(ahead.take());
+        // Generated for, one after another: one each, and what was submitted
+        // then is not counted again.
+        let mut ahead = Ahead::default();
+        for _ in 0..3 {
+            ahead.recorded();
+            ahead.submitted();
+            assert!(ahead.take());
+        }
+        ahead.recorded();
+        assert!(!ahead.pass(true));
+        assert_eq!(ahead.pending, 1);
+        // The next frame's is submitted before this present too: a present
+        // without generated frames drops its own alone.
+        let two = Ahead { pending: 2, sent: 2 };
+        let mut ahead = two;
+        assert!(ahead.pass(true));
+        assert!(ahead.take(), "the next frame's");
+        // One that frames are generated for leaves the next frame's as
+        // submitted: dropped, not laid over a later one.
+        let mut ahead = two;
+        assert!(ahead.take());
+        assert!(ahead.pass(true));
+        assert_eq!(ahead, Ahead::default());
+        // A list submitted again adds none.
+        let mut ahead = Ahead::default();
+        ahead.recorded();
+        ahead.submitted();
+        assert!(ahead.take());
+        ahead.submitted();
+        assert_eq!(ahead, Ahead::default());
+    }
+
+    /// Off, what presents take is as before there was a switch, for all
+    /// orders of eight events; only the count of what was submitted moves.
+    #[test]
+    fn off_the_copies_are_taken_as_ever() {
+        let mut differs_on = 0;
+        for order in 0..4u32.pow(8) {
+            let (mut old, mut off, mut on) = (0u32, Ahead::default(), Ahead::default());
+            let mut same_on = true;
+            for step in 0..8 {
+                match order >> (2 * step) & 3 {
+                    0 => {
+                        old = (old + 1).min(2);
+                        off.recorded();
+                        on.recorded();
+                    }
+                    1 => {
+                        off.submitted();
+                        on.submitted();
+                    }
+                    2 => {
+                        let taken = old > 0;
+                        old -= u32::from(taken);
+                        assert_eq!(off.take(), taken, "{order:#x}");
+                        same_on &= on.take() == taken;
+                    }
+                    _ => {
+                        off.pass(false);
+                        on.pass(true);
+                    }
+                }
+                assert_eq!(off.pending, old, "{order:#x}");
+                assert!(off.sent <= off.pending && on.sent <= on.pending);
+            }
+            differs_on += u32::from(!same_on);
+        }
+        assert!(differs_on > 0, "the orders tell the two states apart");
+    }
+
+    /// Off, each present whose UI was left out is counted, once.
+    #[test]
+    fn off_a_lost_layer_is_still_counted() {
+        let mut ahead = Ahead::default();
+        assert!(!ahead.pass(false));
+        for pending in [1, 2, 2] {
+            ahead.recorded();
+            assert!(!ahead.pass(false), "not submitted yet");
+            ahead.submitted();
+            assert!(ahead.pass(false));
+            assert!(!ahead.pass(false), "counted");
+            assert_eq!(ahead, Ahead { pending, sent: 0 });
+        }
+        assert!(ahead.take(), "left to a later present");
+    }
+
+    #[test]
+    fn the_ui_drop_is_off_unless_asked_for() {
+        for (value, on) in [(None, false), (Some("0"), false), (Some(""), false), (Some("1"), true)] {
+            assert_eq!(asks_ui_drop(value.map(std::ffi::OsStr::new)), on, "{value:?}");
+        }
+        if std::env::var_os("VICTORY_FG_UI_DROP").is_none() && std::env::var_os("VICTORY_AB").is_none() {
+            assert!(!ui_drop());
+        }
+    }
+
+    /// The tests that use this module's statics, one at a time.
+    pub(crate) fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ALONE: Mutex<()> = Mutex::new(());
+        ALONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `from` as the title's UI layer, for tests of what is drawn onto it.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn keep_as_ui_layer(device: &ID3D12Device, list: &HostList, from: &ID3D12Resource, size: [u32; 2]) {
+        assert!(copy_layer(&UI_LAYER, UI_READ, device, list, from, size));
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn no_ui_layer() {
+        *UI_LAYER.lock().unwrap() = None;
+    }
+
+    /// What the stand-in library was last told of a UI resource, and the
+    /// codes it answers a generator's configure and prepare with.
+    static TOLD_UI: Mutex<Option<bool>> = Mutex::new(None);
+    static ANSWERS: [AtomicU32; 2] = [AtomicU32::new(OK), AtomicU32::new(OK)];
+
+    unsafe extern "C" fn no_create(_: *mut *mut c_void, _: *mut Header, _: *const c_void) -> u32 {
+        1
+    }
+    unsafe extern "C" fn no_destroy(_: *mut *mut c_void, _: *const c_void) -> u32 {
+        OK
+    }
+    unsafe extern "C" fn no_query(_: *mut *mut c_void, _: *mut Header) -> u32 {
+        1
+    }
+    unsafe extern "C" fn told(_: *mut *mut c_void, desc: *mut Header) -> u32 {
+        // SAFETY: a live description, of the type its kind says.
+        match unsafe { (*desc).kind } {
+            SWAPCHAIN_REGISTER_UI => {
+                // SAFETY: as above.
+                let ui = unsafe { &*desc.cast::<RegisterUi>() };
+                *TOLD_UI.lock().unwrap() = Some(!ui.ui.resource.is_null());
+                OK
+            }
+            // SAFETY: as above.
+            CONFIGURE if unsafe { (*desc.cast::<Configure>()).enabled } => ANSWERS[0].load(Ordering::Relaxed),
+            PREPARE => ANSWERS[1].load(Ordering::Relaxed),
+            _ => OK,
+        }
+    }
+
+    const SIZE: [u32; 2] = [72, 40];
+    const KEY: ([u32; 2], [u32; 2], u32) = (SIZE, SIZE, 0);
+    const COPY_SOURCE: u32 = 0x800;
+
+    fn presentation(generator: bool, drop: bool) -> Presentation {
+        static API: Api =
+            Api { create: no_create, destroy: no_destroy, configure: told, query: no_query, dispatch: told, legacy_providers: None };
+        let context = || Context { api: &API, handle: null_mut() };
+        Presentation {
+            api: &API,
+            generator_provider: 0,
+            proxy: context(),
+            generator: generator.then(|| Box::new(Generator { context: context(), generated: AtomicU64::new(0), error: AtomicU32::new(0) })),
+            key: Some(KEY),
+            armed: false,
+            next_id: 0,
+            continuous: 0,
+            last_frame: 0,
+            base_presents: 0,
+            logged: false,
+            missing_camera_warning: camera::MissingCameraWarning::default(),
+            hudless: None,
+            before_ui: None,
+            hudless_kept: false,
+            shown_count: 0,
+            ui_registered: false,
+            ui_drop: if drop { || true } else { || false },
+            title_ms: inputs::Span::new(),
+            present_ms: inputs::Span::new(),
+            last_prepare: None,
+            depth_before: depth::Before::default(),
+        }
+    }
+
+    /// A frame's layers copied in a submitted list, as the draws do, and its
+    /// upscale's inputs, if it has one.
+    fn frame(device: &ID3D12Device, upscaled: bool) -> HostList {
+        let host = crate::host::host().unwrap();
+        let list = host.new_list().unwrap();
+        let drawn = Arc::new(HostTexture::new(hudless_texture(device, SIZE).unwrap(), 0x400));
+        let _ = list.move_texture(&drawn, COPY_SOURCE);
+        assert!(copy_layer(&BEFORE_UI, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, device, &list, &drawn.texture, SIZE));
+        assert!(copy_layer(&UI_LAYER, UI_READ, device, &list, &drawn.texture, SIZE));
+        if upscaled {
+            let frame = crate::external::FrameInputs { render: SIZE, ..Default::default() };
+            record_as(&list, Inputs { depth: drawn.clone(), motion: drawn.clone(), frame, pose: None }, false);
+        }
+        list.close();
+        host.execute(&[&list]);
+        list
+    }
+
+    /// A stand-in: its address is asked for, none of its own functions.
+    fn chain(device: &ID3D12Device) -> IDXGISwapChain3 {
+        // SAFETY: an owned COM reference; only `IUnknown`'s functions, which
+        // every interface has, are called.
+        unsafe { IDXGISwapChain3::from_raw(device.clone().into_raw()) }
+    }
+
+    /// A present of each kind that no frames are generated for counts its UI
+    /// lost. With the switch on it drops the layers submitted for it and
+    /// leaves none registered: the next present has none of them to take.
+    /// Off, they are left, taken and registered as before there was a switch.
+    #[test]
+    fn presents_without_generated_frames_drop_their_layers_when_asked() {
+        let Some(host) = crate::host::host() else { return };
+        let _alone = alone();
+        let device = &host.device;
+        let chain = chain(device);
+        let lost = || UI_LOST.load(Ordering::Relaxed);
+        // No upscale; no generator; its configure refused; its prepare
+        // refused; generated for.
+        for (drop, case) in [true, false].into_iter().flat_map(|d| (0..5).map(move |c| (d, c))) {
+            *UI_LAYER.lock().unwrap() = None;
+            *BEFORE_UI.lock().unwrap() = None;
+            let _ = take_inputs();
+            let why = format!("drop {drop}, case {case}");
+            let ui_layers = UI_LAYERS.load(Ordering::Relaxed);
+            let before = lost();
+            let mut p = presentation(case != 1, drop);
+            *TOLD_UI.lock().unwrap() = None;
+            ANSWERS[0].store(u32::from(case == 2), Ordering::Relaxed);
+            ANSWERS[1].store(u32::from(case == 3), Ordering::Relaxed);
+            let drawn = frame(device, case != 0);
+            let present = host.new_list().unwrap();
+            assert_eq!(p.prepare(&chain, device, &present, SIZE, 1), case == 4, "{why}");
+            assert_eq!(lost() - before, u64::from(case != 4), "{why}");
+            assert_eq!(UI_LAYERS.load(Ordering::Relaxed) - ui_layers, u64::from(case == 4), "{why}");
+            // Off, taken back only when generation was armed.
+            let (told, left) = if drop {
+                ([None, None, Some(false), Some(false), Some(true)], [false; 5])
+            } else {
+                ([None, Some(true), Some(true), Some(false), Some(true)], [true, false, false, false, false])
+            };
+            assert_eq!(*TOLD_UI.lock().unwrap(), told[case], "{why}");
+            assert_eq!(p.ui_registered, told[case] == Some(true), "{why}");
+            assert_eq!(p.armed, case == 4, "{why}");
+            assert_eq!(p.before_ui.is_some(), case > usize::from(drop), "{why}");
+            assert_eq!(take_ui_layer(SIZE, drop).is_some(), left[case], "{why}");
+            assert_eq!(take_before_ui(SIZE, drop).is_some(), left[case], "{why}");
+            // Registered, and the next present has no upscale: taken back,
+            // off only when armed.
+            let stays = !drop && matches!(case, 1 | 2);
+            assert!(!p.prepare(&chain, device, &present, SIZE, 2), "{why}");
+            assert_eq!(p.ui_registered, stays, "{why}");
+            assert_eq!(*TOLD_UI.lock().unwrap() == Some(true), stays, "{why}");
+            assert_eq!(lost() - before, u64::from(case != 4), "{why}: counted once");
+            present.close();
+            host.execute(&[&present]);
+            [&drawn, &present].iter().for_each(|l| l.reset());
+        }
+        // One registered while generation is not armed is taken back too.
+        for drop in [true, false] {
+            let mut p = presentation(true, drop);
+            p.ui_registered = true;
+            *TOLD_UI.lock().unwrap() = None;
+            p.disable(&chain);
+            assert_eq!(p.ui_registered, !drop);
+            assert_eq!(*TOLD_UI.lock().unwrap(), drop.then_some(false));
+        }
+    }
+
+    /// A list of before the size changed, submitted after, adds nothing to
+    /// the new layer's count; a layer of another size than the present's is
+    /// dropped by it, once submitted, with the switch on.
+    #[test]
+    fn a_layer_of_another_size_is_not_counted_and_left_only_with_the_drop_off() {
+        let Some(host) = crate::host::host() else { return };
+        let _alone = alone();
+        let device = &host.device;
+        static KEPT: Mutex<Option<Layer>> = Mutex::new(None);
+        let ahead = || KEPT.lock().unwrap().as_ref().unwrap().ahead;
+        let copy = |size: [u32; 2]| {
+            let list = host.new_list().unwrap();
+            let from = Arc::new(HostTexture::new(hudless_texture(device, size).unwrap(), 0x400));
+            let _ = list.move_texture(&from, COPY_SOURCE);
+            assert!(copy_layer(&KEPT, UI_READ, device, &list, &from.texture, size));
+            list.close();
+            list
+        };
+        let large = [96, 64];
+        for drop in [true, false] {
+            let [old, new] = [copy(SIZE), copy(large)];
+            host.execute(&[&old]);
+            assert_eq!(ahead(), Ahead { pending: 1, sent: 0 });
+            // Recorded ahead of a present of the old size: not dropped by it.
+            assert!(matches!(take_layer(&KEPT, SIZE, drop), (None, false)));
+            host.execute(&[&new]);
+            assert_eq!(ahead(), Ahead { pending: 1, sent: 1 });
+            assert!(matches!(take_layer(&KEPT, SIZE, drop), (None, true)));
+            // Off it is counted and left.
+            assert_eq!(ahead(), Ahead { pending: u32::from(!drop), sent: 0 });
+            let more = copy(large);
+            host.execute(&[&more]);
+            assert!(matches!(take_layer(&KEPT, large, drop), (Some(_), false)));
+            [&old, &new, &more].iter().for_each(|l| l.reset());
+        }
     }
 
     #[test]

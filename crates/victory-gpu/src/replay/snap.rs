@@ -120,6 +120,8 @@ fn stop(r: &Recorder, phase: &mut Phase, e: &(dyn std::error::Error + Send + Syn
 }
 
 pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
+    // (Over the freeing at the end too, when `armed` is off again.)
+    let _held_up = super::record::recording().then(crate::stall::pause);
     let mut phase = lock(&r.submits);
     phase.presents += 1;
     let presents = phase.presents;

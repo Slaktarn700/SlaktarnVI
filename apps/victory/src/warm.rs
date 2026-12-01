@@ -23,7 +23,9 @@ const SLOW_MS: f64 = 1000.0;
 
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
-    Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
+    // (Made too: a cache that no run has written yet has none.)
+    cfg.cache_subdir("shaders")?;
+    cfg.cache_subdir("pipelines")
 }
 
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
@@ -45,6 +47,7 @@ fn warm(
     start_worker: impl Fn(&[usize], &std::fs::File) -> Result<Child> + Sync,
 ) -> Result<()> {
     let began = Instant::now();
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(dir);
@@ -87,6 +90,9 @@ fn warm(
         bad.len(),
         all.len()
     );
+    if keys.is_empty() {
+        println!("no pipelines recorded yet: play once, then Prepare again");
+    }
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
@@ -317,6 +323,17 @@ mod tests {
             .stdout(stdout)
             .stderr(Stdio::null())
             .spawn()?)
+    }
+
+    /// The folder a fresh cache lacks: the error was "Path not found" where the
+    /// first file was opened (issue 23 of the public repository).
+    #[test]
+    fn warm_makes_its_folder_on_an_empty_cache() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("pipelines");
+        warm(&dir, "fp", Some(1), None, false, true, |_, _| panic!("nothing to make"))?;
+        assert!(dir.join("warm-done.txt").exists());
+        Ok(())
     }
 
     #[test]

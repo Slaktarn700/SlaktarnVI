@@ -10,6 +10,7 @@
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
+pub(crate) mod filler;
 #[cfg(windows)]
 pub(crate) mod host;
 
@@ -209,7 +210,99 @@ static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::s
 pub(crate) struct SyncedHeaps(Option<u64>);
 
 #[cfg(windows)]
+impl SyncedHeaps {
+    /// Tests: the round it waits for, if it was not done at once.
+    #[cfg(test)]
+    pub(crate) fn round(&self) -> Option<u64> {
+        self.0
+    }
+
+    /// Tests: until round `round` is done.
+    #[cfg(test)]
+    pub(crate) fn wait_in_test(round: u64) {
+        drop(SyncedHeaps(Some(round)));
+    }
+}
+
+/// Tests: the title heap (its start) that no round looks at until the thread
+/// that holds it asks for one (one it waits for, or any: [`Until`]): rounds of
+/// other tests and early ones would bring it up to date whatever the test's own
+/// submission does.
+#[cfg(all(windows, test))]
+static HELD_HEAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(windows, test))]
+thread_local! {
+    static HOLDS_HEAP: std::cell::Cell<Option<Until>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: what ends a [`HeldHeap`].
+#[cfg(all(windows, test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Until {
+    /// The thread asks for a round that its submission waits for.
+    Waited,
+    /// It asks for any.
+    Asked,
+}
+
+/// Tests: [`HELD_HEAP`], by this thread; one test at a time.
+#[cfg(all(windows, test))]
+pub(crate) struct HeldHeap(#[expect(dead_code, reason = "held")] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(all(windows, test))]
+impl HeldHeap {
+    pub(crate) fn new(start: u64, until: Until) -> Self {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        // (A round that is looking at it has ended.)
+        let _between = SYNC_IN_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        HELD_HEAP.store(start, std::sync::atomic::Ordering::SeqCst);
+        HOLDS_HEAP.set(Some(until));
+        HeldHeap(one)
+    }
+
+    /// This thread asks for a round, which it waits for or not.
+    fn asked(waited: bool) {
+        if HOLDS_HEAP.get().is_some_and(|until| waited || until == Until::Asked) {
+            HELD_HEAP.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(all(windows, test))]
+impl Drop for HeldHeap {
+    fn drop(&mut self) {
+        Self::asked(true);
+        HOLDS_HEAP.set(None);
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
+    #[cfg(test)]
+    HeldHeap::asked(true);
+    ask_round()
+}
+
+/// As [`begin_sync_heaps_after`] for a submission that does not wait for the
+/// round (`crate::host::alone`): it is asked for all the same, at the same
+/// time. Not for the card's sake alone is it made: which slots' buffer views
+/// changed, and the records that wait some frames ([`host::HostHeap::copied_wait`],
+/// stamped with the frame), are noted by it for the next frame's lists. The
+/// round comes back for tests.
+#[cfg(windows)]
+pub(crate) fn ask_sync_heaps(mark: u64) -> Option<u64> {
+    #[cfg(test)]
+    HeldHeap::asked(false);
+    // (A round synced at once, VICTORY_HEAP_SYNC_ASIDE=0, is as before.)
+    let mut asked = if mark == 0 { ask_round() } else { begin_sync_heaps_after(mark) };
+    asked.0.take()
+}
+
+/// [`begin_sync_heaps`].
+#[cfg(windows)]
+fn ask_round() -> SyncedHeaps {
     if !sync_aside() {
         sync_heaps();
         return SyncedHeaps(None);
@@ -269,6 +362,8 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
     rounds.0 += 1;
     let mine = rounds.0;
+    #[cfg(feature = "diagnostics")]
+    crate::blocked::heaps_asked(mine, crate::blocked::Asked::Prepare);
     drop(rounds);
     SYNC_ROUNDS.1.notify_all();
     SyncedHeaps(Some(mine))
@@ -291,6 +386,10 @@ pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
     }
     let asked = rounds.0 < mark;
     rounds.0 = rounds.0.max(mark);
+    #[cfg(feature = "diagnostics")]
+    if asked {
+        crate::blocked::heaps_asked(mark, crate::blocked::Asked::Prepare);
+    }
     drop(rounds);
     if asked {
         SYNC_ROUNDS.1.notify_all();
@@ -306,8 +405,12 @@ pub(crate) fn begin_sync_heaps_after(mark: u64) -> SyncedHeaps {
 /// title's submit: the round runs while the submission waits in the line).
 /// 0 if the records are not synced by a thread of their own (or it has not
 /// started yet).
+///
+/// `how`: where this is asked from, for the counters.
 #[cfg(windows)]
-pub(crate) fn round_after_now() -> u64 {
+pub(crate) fn round_after_now(how: crate::blocked::Asked) -> u64 {
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = how;
     if !sync_aside() {
         return 0;
     }
@@ -318,6 +421,8 @@ pub(crate) fn round_after_now() -> u64 {
     let (round, ask) = crate::port_journal::round_after(rounds.0, rounds.1);
     if ask {
         rounds.0 = round;
+        #[cfg(feature = "diagnostics")]
+        crate::blocked::heaps_asked(round, how);
         drop(rounds);
         SYNC_ROUNDS.1.notify_all();
         crate::port_journal::STATS[crate::port_journal::ROUNDS_ASKED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -355,10 +460,14 @@ impl Drop for SyncedHeaps {
         };
         let began = std::time::Instant::now();
         let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        let done = rounds.1 >= mine;
         while rounds.1 < mine {
             rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
         }
         drop(rounds);
+        #[cfg(feature = "diagnostics")]
+        crate::blocked::heaps_waited(mine, began, done);
         SYNCED[6].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -404,6 +513,10 @@ fn sync_heaps_held() {
     let frame = crate::frame::current();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, end, at) in heaps.iter() {
+        #[cfg(test)]
+        if HELD_HEAP.load(std::sync::atomic::Ordering::SeqCst) == start {
+            continue;
+        }
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
         let (Some(Some(host)), Some(written), Some(step)) =
@@ -1309,7 +1422,12 @@ impl Views {
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
+    words_as(view, filler::mode())
+}
+
+fn words_as(view: View, mode: filler::Mode) -> [u32; 2] {
     use std::sync::atomic::Ordering::Relaxed;
+    let view = filler::named(view, mode);
     if inline() {
         match &view {
             View::Constant(address, size) => {
@@ -1451,7 +1569,22 @@ fn wait_for(resource: usize, handle: u64) {
         }
         slots.len() > MOST
     };
-    if many {
+    // A small texture written through unordered access alone may be taken
+    // from the heap by index only, by the programs that write it and those
+    // that read it: no list would ever name it, and the slot would wait for
+    // ever (`crate::resource::made_with_its_view`).
+    static UNORDERED_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = !many && crate::resource::made_with_its_view(resource as This);
+    if now {
+        let n = UNORDERED_NOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(
+                n,
+                "host copies made for small unordered-access textures when their views were written into the view heap, since the start (VICTORY_UNORDERED_NOW_KB)"
+            );
+        }
+    }
+    if many || now {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
     } else if !crate::resource::host_waits(resource as This) {
@@ -1841,6 +1974,30 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+/// Tests: a view heap of `count` slots that shaders see.
+#[cfg(all(windows, test))]
+pub(crate) fn heap_in_test<'a>(count: u32) -> &'a Heap {
+    // The words of a description, and of a placement: none.
+    let desc = [u64::from(VIEWS_KIND) | u64::from(count) << 32, u64::from(SHADER_VISIBLE) | 1 << 32, 0, 0];
+    let mut h: This = std::ptr::null();
+    create_heap(std::ptr::null(), desc.as_ptr().cast(), &HEAP_IIDS[0], &mut h);
+    heap(h)
+}
+
+/// Tests: a shader-visible heap of `count` samplers, or views, in title memory.
+#[cfg(all(windows, test))]
+pub(crate) fn placed_in_test<'a>(samplers: bool, count: u32, address: u64) -> &'a Heap {
+    #[repr(C)]
+    struct Placed(HeapDesc, Placement);
+    let desc = Placed(
+        HeapDesc { kind: if samplers { SAMPLERS } else { VIEWS_KIND }, count, flags: SHADER_VISIBLE, nodes: 1 },
+        Placement { address, size: u64::from(count) * if samplers { 16 } else { 32 } },
+    );
+    let mut h: This = std::ptr::null();
+    create_heap(std::ptr::null(), &desc.0, &HEAP_IIDS[0], &mut h);
+    heap(h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2114,9 +2271,12 @@ mod tests {
         let null = std::ptr::null();
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
-        // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
-        let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        // A resource description and a view no other test uses (the words
+        // that mean nothing too, which come back but with
+        // `VICTORY_VIEW_FILLER=0`).
+        let kept = filler::mode() != filler::Mode::Blank;
+        let resource: [u32; 14] = std::array::from_fn(|k| if kept || !matches!(k, 1 | 13) { 0x5ee0_0000 + k as u32 } else { 0 });
+        let mut desc: [u32; 16] = std::array::from_fn(|k| if kept || k < 12 { 0x7a70_0000 + k as u32 } else { 0 });
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource,
@@ -2215,5 +2375,34 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+}
+
+#[cfg(all(test, windows, feature = "diagnostics"))]
+mod round_age_tests {
+    use crate::blocked::{Asked, test};
+
+    /// The rounds of the heaps' records tell how they were asked for: at the
+    /// preparing, at a submit, when a wait went; a round asked for and not
+    /// begun keeps its first asking.
+    #[test]
+    fn rounds_tell_how_they_were_asked_for() {
+        drop(super::begin_sync_heaps());
+        assert_eq!(test::AGE.get().0, Asked::Prepare as usize);
+        // (Other tests ask for rounds too, and one of theirs may stand in for
+        // this one's: then it is theirs that is told.)
+        let mut seen = [false; 2];
+        for _ in 0..200 {
+            for how in [Asked::Submit, Asked::WaitGone] {
+                let mark = super::round_after_now(how);
+                assert_ne!(mark, 0, "no thread makes rounds");
+                drop(super::begin_sync_heaps_after(mark));
+                seen[how as usize] |= test::AGE.get().0 == how as usize;
+            }
+            // A floor that nobody asked for yet is asked for at the preparing.
+            drop(super::begin_sync_heaps_after(super::round_mark()));
+        }
+        assert_eq!(seen, [true; 2]);
+        assert_eq!(test::AGE.get().0, Asked::Prepare as usize);
     }
 }

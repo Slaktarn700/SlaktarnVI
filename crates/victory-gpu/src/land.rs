@@ -279,7 +279,11 @@ impl Pool {
             return;
         }
         let _spread = crate::timeline::span("landing: spread over threads");
+        #[cfg(feature = "diagnostics")]
+        let waiting = std::time::Instant::now();
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        crate::blocked::lane_ns(crate::blocked::Lane::Pools, waiting.elapsed().as_nanos() as u64);
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
@@ -300,9 +304,13 @@ impl Pool {
         let mut state = self.state();
         // (After a panic here: nothing more is begun.)
         state.work = None;
+        #[cfg(feature = "diagnostics")]
+        let waiting = std::time::Instant::now();
         while state.running > 0 {
             state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+        #[cfg(feature = "diagnostics")]
+        crate::blocked::lane_ns(crate::blocked::Lane::Pools, waiting.elapsed().as_nanos() as u64);
         let panicked = state.panicked;
         drop(state);
         if let Err(panic) = ran {

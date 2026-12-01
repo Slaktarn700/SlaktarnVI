@@ -80,11 +80,17 @@ impl Placed {
         self.from.is_some()
     }
 
+    /// Where its list holds the bytes it took on the CPU at submission.
+    pub(super) fn held_at(&self) -> Option<usize> {
+        self.from
+    }
+
     /// At submission, in the order of the steps: the list's upload memory
     /// takes the source's bytes and, if `free` (no flight in the air may write
     /// source or destination), title memory at the destination does. Gives
-    /// the bytes if it took them.
-    pub(super) fn prepare(&self, free: bool) -> Option<Vec<u8>> {
+    /// the bytes if it took them. `held`: what the card will copy, with what
+    /// title memory holds now ([`known`]), where its upload memory took it.
+    pub(super) fn prepare(&self, free: bool, held: &mut Option<std::sync::Arc<known::Put>>) -> Option<Vec<u8>> {
         if !free && self.from.is_none() {
             return None;
         }
@@ -95,14 +101,28 @@ impl Placed {
             // SAFETY: the list's own upload memory of that many bytes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
         }
+        let keeps = self.from.is_some() && self.len <= known::ONE && known::watching();
         if !free {
+            if keeps {
+                let mut then = vec![0u8; self.len];
+                if read_into(self.dst as *const u8, &mut then) {
+                    *held = Some(std::sync::Arc::new(known::Put::new(self.dst, bytes.into(), then.into(), false)));
+                }
+            }
             return None;
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
         // Title memory that is not all there was left alone.
         let mut there = vec![0u8; self.len];
-        (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)
+        if !(read_into(self.dst as *const u8, &mut there) && there == bytes) {
+            return None;
+        }
+        if keeps {
+            let bytes: std::sync::Arc<[u8]> = there.into();
+            *held = Some(std::sync::Arc::new(known::Put::new(self.dst, bytes.clone(), bytes, true)));
+        }
+        Some(bytes)
     }
 }
 
@@ -240,7 +260,44 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
-    crate::shadow::peek(src as u64, len as u64).filter(|s| s.written() && !s.in_place())
+    crate::shadow::peek(src as u64, len as u64)
+        .filter(|s| owned(s.written() || s.gpu_only(), s.in_place(), s.stores_kept(), crate::memory::size_copies()))
+}
+
+/// Whether a source's host copy is the shaders' ([`shaders_own`]): written by
+/// declared shader writes, or (`by_address`, [`crate::memory::size_copies`])
+/// stored in by address without being declared, as the structure builder
+/// stores compacted sizes; never one that is title memory itself.
+fn owned(written: bool, in_place: bool, stores_kept: bool, by_address: bool) -> bool {
+    !in_place && (written || (by_address && stores_kept))
+}
+
+/// With [`crate::memory::size_copies`], a copy of at most this many bytes out
+/// of the builder's sizes, into memory without a host copy, goes behind its
+/// list.
+const LATE_MOST: usize = 64;
+
+impl HostList {
+    /// Whether a copy that cannot be placed is one of the builder's compacted
+    /// sizes into memory the card does not hold (the title's own objects,
+    /// which its CPU reads). Then it is done when the list has run, from
+    /// title memory, which by then holds what the builder stored; at
+    /// submission it read the size of an older structure, and compaction
+    /// copies overran their room (VIctory-NVIDIA 1788f11, MJ26 f6e40733).
+    pub(crate) fn late_size_copy(dst: usize, src: usize, len: usize) -> bool {
+        if !crate::memory::size_copies()
+            || len > LATE_MOST
+            || crate::shadow::peek(dst as u64, len as u64).is_some_and(|s| !s.in_place())
+        {
+            return false;
+        }
+        let late = match crate::shadow::peek(src as u64, len as u64) {
+            None => crate::memory::in_size_pages(src as u64, len as u64),
+            Some(s) => owned(s.written(), s.in_place(), s.stores_kept(), true),
+        };
+        crate::memory::size_copy_counted(late);
+        late
+    }
 }
 
 impl HostList {
@@ -253,7 +310,13 @@ impl HostList {
         let Some(host) = host() else {
             return false;
         };
-        let Some(to) = crate::shadow::peek(dst as u64, len as u64).filter(|s| !s.in_place()) else {
+        // Into memory only the GPU uses: its host copy, made now if there is
+        // none yet (a copy into title memory at submission would reach none).
+        let to = match crate::watch::gpu_only(dst, dst + len) {
+            true => crate::shadow::find(dst as u64, len as u64),
+            false => crate::shadow::peek(dst as u64, len as u64),
+        };
+        let Some(to) = to.filter(|s| !s.in_place()) else {
             return false;
         };
         let own = shaders_own(src, len);
@@ -479,6 +542,17 @@ pub(super) fn forward_fills(runs: &[&HostList], written: &[(usize, usize)]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn by_address_sources_are_the_shaders_only_when_asked() {
+        // (written, in place, stores kept, switch)
+        assert!(super::owned(true, false, false, false));
+        assert!(!super::owned(true, true, false, false));
+        assert!(!super::owned(false, false, true, false));
+        assert!(super::owned(false, false, true, true));
+        assert!(!super::owned(false, true, true, true));
+        assert!(!super::owned(false, false, false, true));
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.

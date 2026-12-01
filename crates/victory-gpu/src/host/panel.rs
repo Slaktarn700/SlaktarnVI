@@ -1,4 +1,4 @@
-//! Diagnostics: the run's numbers on the picture (`VICTORY_PANEL=1`; off by
+//! The run's numbers on the picture (`VICTORY_PANEL=1`; off by
 //! default; F3 shows and hides it while our window has the focus): white
 //! text on a black box, or (`VICTORY_PANEL_STYLE=compact`) outlined text
 //! without a background, in the upper left corner of what is shown, so that a
@@ -15,17 +15,14 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_F4};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F3;
 
+use super::dots::{BOX, CELL, GLYPH, NAME, RATE, VALUE, card_buffer, colours, copy_box, expanded, glyph, key_pressed, put};
 use super::{Host, HostList, transition};
 
 /// How often the numbers change.
 const EVERY: Duration = Duration::from_millis(500);
 
-/// A character's dots, and with the space beside and below it.
-const GLYPH: (u32, u32) = (5, 7);
-const CELL: (u32, u32) = (6, 10);
 /// Characters in a line, lines, and the box's rim in dots.
 const COLUMNS: u32 = 36;
 /// The rows below the head: nine pairs, a rule, three lines of the PC's own.
@@ -58,75 +55,24 @@ fn shown() -> &'static AtomicBool {
     SHOWN.get_or_init(|| AtomicBool::new(asked()))
 }
 
+static KEYS: std::sync::Mutex<Option<&str>> = std::sync::Mutex::new(None);
+
+/// The key layout in use (keyboard and mouse play), for the panel's last line.
+pub fn panel_keys(layout: &'static str) {
+    *KEYS.lock().unwrap_or_else(|e| e.into_inner()) = Some(layout);
+}
+
+/// The last line with the key layout in place of the PC's memory, which a
+/// row above has too; the build stays.
+fn with_keys(last: &str, layout: &str) -> String {
+    let build = last.split_once(" - ").map_or(last, |(_, build)| build);
+    format!("KEYS {layout} - {build}").chars().take(COLUMNS as usize).collect()
+}
+
 /// F3 was pressed since the last call, with one of our windows in front.
 fn pressed() -> bool {
     static DOWN: AtomicBool = AtomicBool::new(false);
     key_pressed(VK_F3, &DOWN)
-}
-
-/// That key was pressed since the last call (`down` its last state), with
-/// one of our windows in front.
-fn key_pressed(key: u16, last: &AtomicBool) -> bool {
-    // SAFETY: a plain query.
-    let down = unsafe { GetAsyncKeyState(i32::from(key)) } < 0;
-    if last.swap(down, Ordering::Relaxed) || !down {
-        return false;
-    }
-    let mut process = 0;
-    // SAFETY: plain queries; room for the answer.
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
-    process == std::process::id()
-}
-
-/// Seven rows of five dots, the leftmost the highest bit.
-#[rustfmt::skip]
-const fn glyph(c: u8) -> [u8; 7] {
-    match c {
-        b'0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
-        b'1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        b'2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
-        b'3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
-        b'4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-        b'5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
-        b'6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
-        b'7' => [0b11111, 0b00001, 0b00010, 0b00010, 0b00100, 0b00100, 0b00100],
-        b'8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
-        b'9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
-        b'A' => [0b00100, 0b01010, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001],
-        b'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
-        b'C' => [0b01111, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b01111],
-        b'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
-        b'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
-        b'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
-        b'G' => [0b01111, 0b10000, 0b10000, 0b10011, 0b10001, 0b10001, 0b01111],
-        b'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        b'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        b'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100],
-        b'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
-        b'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-        b'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
-        b'N' => [0b10001, 0b11001, 0b11001, 0b10101, 0b10011, 0b10011, 0b10001],
-        b'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        b'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
-        b'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
-        b'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-        b'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
-        b'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        b'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        b'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
-        b'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
-        b'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
-        b'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
-        b'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
-        b'.' => [0, 0, 0, 0, 0, 0b01100, 0b01100],
-        b'/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
-        b'-' => [0, 0, 0, 0b11111, 0, 0, 0],
-        b'%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
-        b':' => [0, 0b01100, 0b01100, 0, 0b01100, 0b01100, 0],
-        b'+' => [0, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0],
-        b' ' => [0; 7],
-        _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
-    }
 }
 
 /// The box's size in dots.
@@ -158,6 +104,11 @@ fn scale(height: u32) -> u32 {
     (height / 540).max(1)
 }
 
+/// What the box takes of a picture that high, in pixels.
+pub(super) fn taken(height: u32) -> (u32, u32) {
+    panel_size(scale(height), compact())
+}
+
 /// A row of the box.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Row {
@@ -171,35 +122,12 @@ pub(super) enum Row {
     Note(String),
 }
 
-/// The colours of a dot: the box, values, names, the rate.
-const BOX: u8 = 0;
-const VALUE: u8 = 1;
-const NAME: u8 = 2;
-const RATE: u8 = 3;
-const SHADES: [[f32; 3]; 4] = [[0.06, 0.06, 0.07], [1.0, 1.0, 1.0], [0.62, 0.63, 0.66], [0.95, 0.26, 0.24]];
-
 /// The dots of the box, a colour each ([`SHADES`]), row by row.
 fn drawn(rows: &[Row]) -> Vec<u8> {
     let (width, height) = dots();
     let mut out = vec![BOX; (width * height) as usize];
-    // `text` from dot (x, y) on, `k` dots to a glyph's dot.
     let mut put = |text: &str, x: u32, y: u32, k: u32, colour: u8| {
-        for (i, c) in text.bytes().enumerate() {
-            let rows = glyph(c.to_ascii_uppercase());
-            for (gy, bits) in rows.iter().enumerate() {
-                for gx in 0..GLYPH.0 {
-                    if (bits >> (GLYPH.0 - 1 - gx)) & 1 == 0 {
-                        continue;
-                    }
-                    for (dx, dy) in (0..k).flat_map(|dx| (0..k).map(move |dy| (dx, dy))) {
-                        let (px, py) = (x + (i as u32 * CELL.0 + gx) * k + dx, y + gy as u32 * k + dy);
-                        if px < width - RIM && py < height {
-                            out[(py * width + px) as usize] = colour;
-                        }
-                    }
-                }
-            }
-        }
+        put(&mut out, (width, height), RIM, text, (x, y), k, colour);
     };
     let wide = |text: &str, k: u32| (text.len() as u32 * CELL.0).saturating_sub(1) * k;
     let right = |text: &str| (width - RIM).saturating_sub(wide(text, 1)).max(RIM);
@@ -248,56 +176,9 @@ fn drawn(rows: &[Row]) -> Vec<u8> {
     out
 }
 
-/// A float as a half (for the few shades of the box: finite, 0 to 1).
-fn half(v: f32) -> u16 {
-    if v <= 0.0 {
-        return 0;
-    }
-    let bits = v.to_bits();
-    let exponent = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
-    if exponent <= 0 {
-        return 0;
-    }
-    ((exponent as u16) << 10) | ((bits >> 13) & 0x3FF) as u16
-}
-
-/// The bytes of a pixel of each of [`SHADES`] in a swap chain's format.
-fn colours(format: DXGI_FORMAT) -> Option<[Vec<u8>; 4]> {
-    let byte = |v: f32| (v * 255.0 + 0.5) as u8;
-    let of = |make: &dyn Fn([f32; 3]) -> Vec<u8>| SHADES.map(make);
-    Some(match format {
-        DXGI_FORMAT_R8G8B8A8_UNORM => of(&|[r, g, b]| vec![byte(r), byte(g), byte(b), 0xFF]),
-        DXGI_FORMAT_B8G8R8A8_UNORM => of(&|[r, g, b]| vec![byte(b), byte(g), byte(r), 0xFF]),
-        DXGI_FORMAT_R10G10B10A2_UNORM => of(&|[r, g, b]| {
-            let ten = |v: f32| (v * 1023.0 + 0.5) as u32;
-            (ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30).to_le_bytes().to_vec()
-        }),
-        DXGI_FORMAT_R16G16B16A16_FLOAT => of(&|[r, g, b]| [r, g, b, 1.0].into_iter().flat_map(|v| half(v).to_le_bytes()).collect()),
-        _ => return None,
-    })
-}
-
 /// The box as rows of `pitch` bytes.
 fn painted(rows: &[Row], scale: u32, colours: &[Vec<u8>; 4], pitch: usize) -> Vec<u8> {
-    let (width, height) = size(scale);
-    let bytes = colours[0].len();
-    let dots_wide = dots().0;
-    let picture = drawn(rows);
-    let mut out = vec![0; pitch * height as usize];
-    for y in 0..height / scale {
-        let top = pitch * (y * scale) as usize;
-        for x in 0..width / scale {
-            let colour = &colours[usize::from(picture[(y * dots_wide + x) as usize])];
-            for i in 0..scale {
-                let at = top + (x * scale + i) as usize * bytes;
-                out[at..at + bytes].copy_from_slice(colour);
-            }
-        }
-        for i in 1..scale as usize {
-            out.copy_within(top..top + pitch, top + i * pitch);
-        }
-    }
-    out
+    expanded(&drawn(rows), dots(), scale, colours, pitch)
 }
 
 /// A transparent dot is omitted from the copies onto the title's picture.
@@ -393,7 +274,6 @@ const COUNTERS: usize = 12;
 impl Counters {
     fn now() -> Counters {
         use super::{CARD_CLOCK_US, COPY_BACK, PREPARING};
-        use crate::copystat::{C, peek};
         let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
         Counters([
             super::worked(),
@@ -405,7 +285,7 @@ impl Counters {
             get(&COPY_BACK[1]),
             get(&crate::shadow::CARD_STATS[0]),
             crate::draw::dropped_now(),
-            peek(C::RecordNs),
+            0,
             crate::draw::drawn(),
             crate::framegen::shown_total(),
         ])
@@ -521,7 +401,7 @@ fn pc_memory() -> (u64, u64) {
 /// frames, where it runs): the log has the real one beside it, as before.
 fn text(c: &[f64; COUNTERS], ms: f64, rates: [(f64, f64, f64); 2], busy: f64, host: &Host) -> Vec<Row> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (_, private) = crate::copystat::process_memory();
+    let (_, private) = super::process_memory();
     let [budget, used, ..] = host.video_memory().unwrap_or_default();
     let (pc_used, pc_all) = pc_memory();
     let idle = (c[1] / 1e3).min(ms);
@@ -545,6 +425,11 @@ fn text(c: &[f64; COUNTERS], ms: f64, rates: [(f64, f64, f64); 2], busy: f64, ho
         Row::Rule,
     ];
     rows.extend(pc(host).iter().cloned().map(Row::Note));
+    if let Some(layout) = *KEYS.lock().unwrap_or_else(|e| e.into_inner())
+        && let Some(Row::Note(last)) = rows.last_mut()
+    {
+        *last = with_keys(last, layout);
+    }
     // With switches that change in the run (`VICTORY_AB`): which are on now,
     // on the last line, for whoever watches the picture.
     #[cfg(feature = "diagnostics")]
@@ -563,13 +448,12 @@ const DISPLAYED: &str = "DISPLAYED";
 /// The upscaler, short: the host's FidelityFX by its version and the
 /// render scale's preset ("FSR 4.1 QUALITY"), or the title's own.
 fn upscaler() -> String {
-    let Some(provider) = crate::external::upscaler() else {
+    let Some((provider, scale)) = crate::external::upscaler() else {
         return "THE TITLES OWN".into();
     };
     // "4.1.1 *": major and minor.
     let version: String = provider.split(['.', ' ']).filter(|p| !p.is_empty()).take(2).collect::<Vec<_>>().join(".");
-    let scale = std::env::var("VICTORY_FFX_SCALE").ok().and_then(|v| v.trim().parse::<f64>().ok());
-    format!("FSR {version} {}", preset(scale))
+    format!("FSR {version} {}", preset(Some(scale)))
 }
 
 /// FidelityFX's name for a render scale (render size over output size).
@@ -616,28 +500,8 @@ impl Buffers {
         let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: bytes,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
-        let mut card: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a buffer.
-        unsafe {
-            host.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card)
-                .ok()?;
-        }
-        Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false, uploaded: false, rectangles: Vec::new() })
+        let card = card_buffer(host, bytes)?;
+        Some(Buffers { format, scale, pitch, uploads, card, turn: 0, fresh: false, uploaded: false, rectangles: Vec::new() })
     }
 
     fn write(&mut self, lines: &[Row], compact_lines: &[String; 2]) {
@@ -703,9 +567,12 @@ impl Panel {
         // F4 (with `VICTORY_CAPTURE`): the next frame saved and listed, as
         // `VICTORY_CAPTURE_FRAMES` would (its targets too, with
         // `VICTORY_DUMP_TARGETS`): what is on the screen when it is seen.
-        static F4: AtomicBool = AtomicBool::new(false);
-        if key_pressed(VK_F4, &F4) {
-            crate::capture::ask(crate::queue::presented() + 2);
+        #[cfg(feature = "diagnostics")]
+        {
+            static F4: AtomicBool = AtomicBool::new(false);
+            if key_pressed(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F4, &F4) {
+                crate::capture::ask(crate::queue::presented() + 2);
+            }
         }
         if pressed() {
             shown().fetch_xor(true, Ordering::Relaxed);
@@ -758,12 +625,12 @@ impl Panel {
             return;
         }
         // Not the title's: the frame recorder leaves it out.
+        #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         let changed = std::mem::take(&mut self.changed);
         if !self.failed {
             self.failed = !Self::onto(&mut self.buffers, &self.lines, &self.compact_lines, changed, host, list, back, (width, height), format);
         }
-        #[cfg(feature = "diagnostics")]
         if !self.over_failed
             && let Some((layer, read)) = crate::framegen::ui_layer_ahead([width, height])
         {
@@ -823,36 +690,28 @@ impl Panel {
                 )]);
                 buffers.uploaded = true;
             }
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&buffers.card),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: format,
-                            Width: w,
-                            Height: h,
-                            Depth: 1,
-                            RowPitch: buffers.pitch,
+            if compact() {
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&buffers.card),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: format,
+                                Width: w,
+                                Height: h,
+                                Depth: 1,
+                                RowPitch: buffers.pitch,
+                            },
                         },
                     },
-                },
-            };
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(back),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            let part = D3D12_BOX {
-                left: 0,
-                top: 0,
-                front: 0,
-                right: w.min(width),
-                bottom: h.min(height),
-                back: 1,
-            };
-            if compact() {
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
                 for rect in &buffers.rectangles {
                     let clipped = D3D12_BOX {
                         right: rect.right.min(width),
@@ -864,7 +723,7 @@ impl Panel {
                     }
                 }
             } else {
-                list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part));
+                copy_box(list, &buffers.card, format, (w, h), buffers.pitch, back, (0, 0), (width, height));
             }
         }
         true
@@ -873,20 +732,27 @@ impl Panel {
 
 #[cfg(test)]
 mod tests {
+    use super::super::dots::{glyph, half};
     use super::*;
 
     /// Every character the lines use has its own picture, and no two look
     /// alike.
     #[test]
     fn characters_differ() {
-        let used: Vec<u8> = (b'0'..=b'9').chain(b'A'..=b'Z').chain(*b"./-%:+ ").collect();
+        let used: Vec<u8> = (b'0'..=b'9').chain(b'A'..=b'Z').chain(*b"./-%:+ ,;'`~()[]<>=\\&*!?#_\"|").collect();
         for (i, a) in used.iter().enumerate() {
-            assert_ne!(glyph(*a), glyph(b'#'), "{} has a picture", *a as char);
+            assert_ne!(glyph(*a), glyph(0), "{} has a picture", *a as char);
             assert!(glyph(*a).iter().all(|row| row >> GLYPH.0 == 0));
             for b in &used[i + 1..] {
                 assert_ne!(glyph(*a), glyph(*b), "{} {}", *a as char, *b as char);
             }
         }
+    }
+
+    #[test]
+    fn the_key_layout_keeps_the_build_on_the_last_line() {
+        assert_eq!(with_keys("32 GB RAM - BUILD 1 T2", "on foot"), "KEYS on foot - BUILD 1 T2");
+        assert!(with_keys(&"x".repeat(99), "vehicle").len() <= COLUMNS as usize);
     }
 
     fn rows() -> Vec<Row> {

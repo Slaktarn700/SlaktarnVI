@@ -13,7 +13,7 @@
 //! it as any texture.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -51,19 +51,34 @@ pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
+    /// Its copy is being recorded for the card (set under [`ON_THEIR_WAY`]):
+    /// too late to leave it out.
+    sent: AtomicBool,
+    /// Its number among the copy's uploads ([`super::Uploads`]).
+    number: u64,
     /// What to do when it has run; `None`: it has.
-    then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
+    then: Mutex<Option<Vec<Then>>>,
 }
 
+/// Told whether the copy ran; if not, a list is to bring the upload.
+type Then = Box<dyn FnOnce(bool) + Send>;
+
 impl Job {
-    /// Calls `f` when the copy has run: now if it has.
-    pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
+    /// Whether the texture's memory is still to be read for it (false too
+    /// while it is read): what was looked at there before is no newer.
+    pub(crate) fn unread(&self) -> bool {
+        self.staging.last.try_lock().is_ok_and(|last| last.hash.is_none())
+    }
+
+    /// Calls `f` when the copy has run, or was left out (which it is told):
+    /// now if so already.
+    pub(crate) fn then(&self, f: impl FnOnce(bool) + Send + 'static) {
         let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
         match then.as_mut() {
             Some(then) => then.push(Box::new(f)),
             None => {
                 drop(then);
-                f();
+                f(self.sent.load(Relaxed));
             }
         }
     }
@@ -92,7 +107,7 @@ pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
     if on() { claim(resource, first, there) } else { None }
 }
 
-fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
+pub(crate) fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     workers()?;
     let turned_down = || {
         STATS[4].fetch_add(1, Relaxed);
@@ -129,12 +144,21 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
     }) else {
         copy.ahead.store(LISTED, Relaxed);
+        LANDED.notify_all();
         return turned_down();
     };
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+    let number = copy.uploads.recorded(staging.first);
+    let job = Arc::new(Job {
+        staging,
+        copy,
+        number,
+        asked: std::time::Instant::now(),
+        sent: AtomicBool::new(false),
+        then: Mutex::new(Some(Vec::new())),
+    });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner()).push((job.copy.serial, job.clone()));
     Some(Taken::New(job))
@@ -146,8 +170,10 @@ pub(crate) fn send(job: &Arc<Job>) {
     QUEUE.1.notify_one();
 }
 
-/// A list is about to record an upload into `copy`: one on its way here runs
-/// first, and no other is taken after it.
+/// A list is about to record an upload into `copy`, or a copy of the card's
+/// own ([`super::before_card_copy`]): an upload on its way here runs first,
+/// and no other is taken after it. One that was not sent to the card within
+/// a second is left out.
 pub(crate) fn listed(copy: &HostTexture) {
     if copy.ahead.compare_exchange(NONE, LISTED, Relaxed, Relaxed) != Err(PENDING) {
         return;
@@ -155,8 +181,30 @@ pub(crate) fn listed(copy: &HostTexture) {
     STATS[5].fetch_add(1, Relaxed);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
-    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
+    // (By the state: a job just claimed is not among those on their way yet.)
+    while copy.ahead.load(Relaxed) == PENDING {
+        let waited = started.elapsed().as_millis();
+        let sent = way.iter().any(|(serial, job)| *serial == copy.serial && job.sent.load(Relaxed));
+        if !sent && waited >= 1000 {
+            copy.ahead.store(LISTED, Relaxed);
+            tracing::warn!("an upload ahead of the lists was not sent within a second: left out");
+            break;
+        }
+        // (The card is not answering.)
+        if waited >= 10_000 {
+            break;
+        }
         way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
+/// A bake's list is about to read `resource`: an upload on its way here runs
+/// first, so that the bytes it brings are not uploaded by the list once more.
+pub(crate) fn landed(resource: This) {
+    if let Some(copy) = crate::resource::made_copy(resource)
+        && copy.ahead.load(Relaxed) == PENDING
+    {
+        listed(&copy);
     }
 }
 
@@ -233,6 +281,7 @@ impl Worker {
             value += 1;
             if let Err(e) = self.copy(&jobs, value) {
                 tracing::warn!(error = %e, "uploads ahead did not run");
+                jobs.iter().for_each(|job| job.sent.store(false, Relaxed));
             }
             finish(jobs);
         }
@@ -240,14 +289,20 @@ impl Worker {
 
     fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
         for job in jobs {
-            job.staging.refresh();
+            job.staging.refresh(0);
         }
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
         unsafe {
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator, None)?;
-            for job in jobs {
+            {
+                let _way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+                for job in jobs {
+                    job.sent.store(job.copy.ahead.load(Relaxed) == PENDING, Relaxed);
+                }
+            }
+            for job in jobs.iter().filter(|job| job.sent.load(Relaxed)) {
                 job.record(&self.list);
             }
             self.list.Close()?;
@@ -289,10 +344,17 @@ impl Job {
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
-        job.staging.uploaded.store(true, Relaxed);
-        job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
-        job.copy.ahead.store(DONE, Relaxed);
+        if job.sent.load(Relaxed) {
+            job.staging.uploaded.store(true, Relaxed);
+            job.staging.dirty.store(false, Relaxed);
+            job.staging.note_held();
+            job.copy.uploads.sent(job.number, job.staging.first);
+            job.copy.brought.store(super::EVERY_SUB, Relaxed);
+            job.copy.ahead.store(DONE, Relaxed);
+        } else {
+            // Not sent: a list's to bring.
+            job.copy.ahead.store(LISTED, Relaxed);
+        }
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
     {
@@ -318,7 +380,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
         }
         let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
         for f in then.into_iter().flatten() {
-            f();
+            f(job.sent.load(Relaxed));
         }
     }
     crate::descriptor::host::flip_now();
@@ -365,11 +427,13 @@ mod tests {
         let also = told.clone();
         let Some(Taken::Known(same)) = claim(texture, 0, u64::MAX) else { panic!("not known") };
         assert!(Arc::ptr_eq(&job, &same));
-        job.then(move || told.send(1).unwrap());
-        same.then(move || also.send(2).unwrap());
+        job.then(move |landed| told.send((1, landed)).unwrap());
+        same.then(move |landed| also.send((2, landed)).unwrap());
+        assert!(job.unread());
         send(&job);
         let wait = std::time::Duration::from_secs(20);
-        assert_eq!((heard.recv_timeout(wait), heard.recv_timeout(wait)), (Ok(1), Ok(2)));
+        assert_eq!((heard.recv_timeout(wait), heard.recv_timeout(wait)), (Ok((1, true)), Ok((2, true))));
+        assert!(!job.unread());
         assert!(there(texture) && claim(texture, 0, u64::MAX).is_none());
         // Level 0 as the card has it, and as the layout says.
         let layout = crate::resource::texture_memory(texture)
