@@ -13,16 +13,12 @@
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
-    EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
+    EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW,
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, IMAGE_RUNTIME_FUNCTION_ENTRY, M128A,
     RtlLookupFunctionEntry, RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
-};
-use windows_sys::Win32::System::LibraryLoader::{
-    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-    GetModuleFileNameW, GetModuleHandleExW,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
 
@@ -110,6 +106,8 @@ fn title_output() -> String {
 
 /// Installs the handlers; call once before running title code.
 pub fn report_crashes() {
+    #[cfg(feature = "diagnostics")]
+    crate::stacks::prepare();
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
         unsafe { report_unhandled(info) };
@@ -501,8 +499,10 @@ pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // thread that stopped (builds with diagnostics, as the stack dump).
     #[cfg(feature = "diagnostics")]
     {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(crate::stacks::dump_stacks);
+        // SAFETY: as above.
+        let code = unsafe { (*(*info).ExceptionRecord).ExceptionCode } as u32;
+        // (What is to be saved of the crash, above, is on disk by now.)
+        crate::stacks::dump_or_end(code);
     }
 }
 
@@ -758,17 +758,21 @@ fn unwind_steps(
     }
 }
 
+/// The base of the image mapped at `address`, if it lies in one. Asked of the
+/// memory, not of the loader: no lock of the loader's is waited for, which a
+/// stuck thread may hold.
+fn image_at(address: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: reads the address space's bookkeeping, not `address` itself.
+    let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
+    (n != 0 && info.State == MEM_COMMIT && info.Type == MEM_IMAGE).then_some(info.AllocationBase as usize)
+}
+
 /// Whether `address` lies in a loaded module.
 fn in_module(address: usize) -> bool {
-    let mut module: HMODULE = std::ptr::null_mut();
-    // SAFETY: looks up the module containing `address`; no reference taken.
-    unsafe {
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            address as *const u16,
-            &mut module,
-        ) != 0
-    }
+    image_at(address).is_some()
 }
 
 /// Whether the frame register that `entry`'s unwind info names, if any,
@@ -792,28 +796,64 @@ fn frame_register_on_stack(
 
 /// `module+rva`, or the bare address.
 pub fn locate(address: usize) -> String {
-    module_of(address).unwrap_or_else(|| format!("{address:#x}"))
+    let mut name = String::new();
+    let _ = locate_into(&mut name, address);
+    name
 }
 
-fn module_of(address: usize) -> Option<String> {
-    let mut module: HMODULE = std::ptr::null_mut();
-    // SAFETY: looks up the module containing `address`; no reference taken.
-    let found = unsafe {
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            address as *const u16,
-            &mut module,
+/// [`locate`] into `out`: no lock, nothing allocated here.
+pub(crate) fn locate_into(out: &mut dyn std::fmt::Write, address: usize) -> std::fmt::Result {
+    let mut path = [0u16; 520];
+    let Some((base, name)) = image_at(address).and_then(|base| Some((base, image_name(base, &mut path)?))) else {
+        return write!(out, "{address:#x}");
+    };
+    for c in char::decode_utf16(name.iter().copied()) {
+        out.write_char(c.unwrap_or('?'))?;
+    }
+    write!(out, "+{:#x}", address - base)
+}
+
+/// The file name (no folders) of the image mapped at `base`, in `path`.
+fn image_name(base: usize, path: &mut [u16; 520]) -> Option<&[u16]> {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryVirtualMemory(
+            process: windows_sys::Win32::Foundation::HANDLE,
+            at: usize,
+            class: i32,
+            out: *mut u16,
+            length: usize,
+            written: *mut usize,
+        ) -> i32;
+    }
+    /// `MemoryMappedFilenameInformation`: a `UNICODE_STRING` (16 bytes, its
+    /// length in bytes first) and the text.
+    const FILE_NAME: i32 = 2;
+    const HEAD: usize = 8;
+    #[repr(align(8))]
+    struct Buffer([u16; 512]);
+    let mut buffer = Buffer([0; 512]);
+    let mut written = 0;
+    // SAFETY: a query about this process, into a buffer of the length given.
+    let status = unsafe {
+        NtQueryVirtualMemory(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            base,
+            FILE_NAME,
+            buffer.0.as_mut_ptr(),
+            size_of_val(&buffer.0),
+            &mut written,
         )
     };
-    if found == 0 {
+    let length = usize::from(buffer.0[0]) / 2;
+    if status < 0 || length == 0 {
         return None;
     }
-    let mut path = [0u16; 260];
-    // SAFETY: `module` is a loaded module; the buffer length is passed.
-    let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-    let path = String::from_utf16_lossy(&path[..len as usize]);
-    let name = path.rsplit('\\').next().unwrap_or(&path);
-    Some(format!("{name}+{:#x}", address - module as usize))
+    let text = buffer.0.get(HEAD..HEAD + length)?;
+    let file = text.iter().rposition(|&c| c == u16::from(b'\\') || c == u16::from(b'/')).map_or(0, |i| i + 1);
+    let file = &text[file..];
+    path[..file.len()].copy_from_slice(file);
+    Some(&path[..file.len()])
 }
 
 /// What is at `address`, for an access violation there: nothing, memory
@@ -852,10 +892,7 @@ fn memory_at(address: usize) -> String {
             _ => format!("protection {:#x}", info.Protect),
         },
     };
-    match module_of(address) {
-        Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
-        _ => protect,
-    }
+    if info.Type == MEM_IMAGE { format!("{protect}, in {}", locate(address)) } else { protect }
 }
 
 #[cfg(test)]

@@ -10,6 +10,13 @@ use crate::resource::PAGEABLE_IIDS;
 #[cfg(windows)]
 mod behind;
 
+/// What stands first in the line of what the queues were given, for
+/// `crate::stall`; `None` if its lock is held.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn heads() -> Option<crate::stall::Heads> {
+    behind::heads()
+}
+
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
         0x0ec870a6,
@@ -833,12 +840,28 @@ pub(crate) enum Written {
     GpuTimestamp,
     /// The CPU's performance counter.
     SystemTimestamp,
+    /// The bytes title memory holds at this address then (a buffer copy put
+    /// behind its list, `HostList::late_size_copy`).
+    From(u64),
 }
 
 impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at`.
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
         let value = match self {
+            Written::From(src) => {
+                // As a copy at submission is done: pages that are not there
+                // are skipped, written pages are told.
+                #[cfg(windows)]
+                crate::host::copy_mapped(at, src as *const u8, bytes, true);
+                // SAFETY: without a host GPU nothing else maps title memory;
+                // both ranges were checked against their buffers.
+                #[cfg(not(windows))]
+                unsafe {
+                    std::ptr::copy(src as *const u8, at, bytes)
+                };
+                return;
+            }
             Written::Value(v) => v,
             Written::GpuTimestamp => {
                 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -946,7 +969,7 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-    if frame.is_power_of_two() {
+    if frame.is_power_of_two() || frame.is_multiple_of(256) {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
         let (drawn, dispatched) = {
@@ -978,6 +1001,7 @@ extern "system" fn present(
     {
         crate::capture::frame_drew(frame, crate::draw::drawn());
         if crate::capture::listed(frame) {
+            let _held_up = crate::stall::pause();
             before_sync();
             crate::capture::dump_targets(frame);
         }
@@ -1065,7 +1089,10 @@ extern "system" fn present(
     let _ = (planes, plane_parameters);
     called.end();
     #[cfg(all(windows, feature = "diagnostics"))]
-    frame_ends();
+    {
+        crate::host::sweeps::shown();
+        frame_ends();
+    }
     S_OK
 }
 
@@ -1377,6 +1404,9 @@ mod tests {
     #[test]
     fn timestamps_and_values_are_written() {
         let mut at = [0u64; 2];
+        let (src, mut dst) = ([1u8, 2, 3, 4, 5, 6, 7, 8], [0u8; 8]);
+        Written::From(src.as_ptr() as u64).write(dst.as_mut_ptr(), 8);
+        assert_eq!(dst, src, "a copy behind its list takes its source then");
         Written::Value(0x1_0000_0002).write(at.as_mut_ptr().cast(), 4);
         assert_eq!(at[0], 2);
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);

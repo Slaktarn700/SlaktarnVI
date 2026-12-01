@@ -8,6 +8,9 @@
 //! `VICTORY_TEST_D3D_DEBUG=1` runs it under the debug layer.
 #![cfg(all(windows, feature = "diagnostics"))]
 
+#[path = "../../victory-shader/src/test_display.rs"]
+mod test_display;
+
 use std::mem::ManuallyDrop;
 
 use victory_gpu::replay::play::{self, Buffers, Options, Player};

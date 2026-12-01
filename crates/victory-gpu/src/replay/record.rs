@@ -373,6 +373,12 @@ pub fn on() -> bool {
     RECORDER.get().is_some()
 }
 
+/// Whether lists are being recorded or a frame captured now (its submissions
+/// and presents take seconds).
+pub(crate) fn recording() -> bool {
+    RECORDER.get().is_some_and(|r| r.armed.load(Ordering::SeqCst))
+}
+
 thread_local! {
     static OURS: Cell<u32> = const { Cell::new(0) };
 }

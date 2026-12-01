@@ -228,6 +228,8 @@ enum Does {
     Copy { dst: usize, src: usize, len: usize, asked: bool },
     /// `to`: its memory can be given the bytes on the card.
     Fill { src: usize, len: usize, asked: bool, to: bool },
+    /// A fill that takes bytes held ([`known`]): it reads and writes nothing.
+    Known,
     /// Another read on the CPU (a texture, vertices expanded).
     Read { from: usize, to: usize, asked: bool },
     /// A refresh of a host copy (named by its address).
@@ -385,7 +387,10 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     // right in title memory only at the landing where it copies on the card.
     // Without card steps the first waited, and the chain waits too
     // ([`place::read_by`]).
-    if !order.is_empty() {
+    //
+    // (Also with nothing for the card, if fills take bytes held: the
+    // submission does not wait then either.)
+    if !order.is_empty() || does.iter().any(|d| matches!(d, Does::Known)) {
         let mut landing: Vec<(usize, usize)> = Vec::new();
         for (i, d) in does.iter().enumerate() {
             let read = match *d {
@@ -457,6 +462,20 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
 /// write is there: the one they all write it through, or without any the
 /// one shaders would be given.
 fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+    let found = || crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it").map(Some);
+    held_by(writers, from, to, found)?.ok_or("no host copy of it")
+}
+
+/// [`holder`] of what is there already: none if a host copy may have to be
+/// made.
+fn holder_now(writers: &[Writer], from: usize, to: usize) -> Result<Option<Arc<Shadow>>, &'static str> {
+    held_by(writers, from, to, || Ok(crate::shadow::peek(from as u64, (to - from) as u64)))
+}
+
+/// What [`holder`] looks up.
+type Holder = Result<Option<Arc<Shadow>>, &'static str>;
+
+fn held_by(writers: &[Writer], from: usize, to: usize, find: impl FnOnce() -> Holder) -> Holder {
     let mut found: Option<&Arc<Shadow>> = None;
     for w in writers.iter().filter(|w| meet((w.from, w.to), (from, to))) {
         match (&w.shadow, found) {
@@ -467,14 +486,144 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
     }
     let shadow = match found {
         Some(s) => s.clone(),
-        None => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
+        None => match find()? {
+            Some(s) => s,
+            None => return Ok(None),
+        },
     };
     let (start, len) = shadow.span();
     if shadow.in_place() || (from as u64) < start || to as u64 > start + len {
         return Err("no host copy holds all of it");
     }
-    Ok(shadow)
+    Ok(Some(shadow))
 }
+
+/// What is done on the card for the steps `chosen` ([`ops`]).
+struct Ops {
+    ops: Vec<Op>,
+    /// The places read (host copy, address, bytes, level): where in the
+    /// buffer between their bytes are, up to `end`.
+    places: HashMap<(usize, usize, usize, u32), u64>,
+    end: u64,
+    /// A host copy was not there yet (`hold` gave none): its step is left out.
+    not_asked: bool,
+}
+
+/// The steps `chosen` of `does`, or why the submission waits after all.
+/// `hold`: what holds a range, behind what the writers write.
+fn ops(
+    does: &[Does],
+    steps: &[(usize, usize)],
+    chosen: &[(usize, u32)],
+    runs: &[&HostList],
+    mut writers: Vec<Writer>,
+    hold: &dyn Fn(&[Writer], usize, usize) -> Holder,
+) -> Result<Ops, &'static str> {
+    let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
+    let mut places: HashMap<(usize, usize, usize, u32), u64> = HashMap::default();
+    // Some 2,800 fills a frame, of a few hundred places: what holds each
+    // is looked for once, as long as no copy is added to the writers.
+    let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
+    let mut room = HashMap::default();
+    let (mut end, mut not_asked) = (0u64, false);
+    for &(i, level) in chosen {
+        let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
+            continue;
+        };
+        let (Does::Copy { len, .. } | Does::Fill { len, .. }) = does[i] else {
+            continue;
+        };
+        if len == 0 {
+            return Err("nothing to read");
+        }
+        let from = match held.get(&(src, len)) {
+            Some(from) => from.clone(),
+            None => {
+                let Some(from) = hold(&writers, src, src + len)? else {
+                    not_asked = true;
+                    continue;
+                };
+                held.insert((src, len), from.clone());
+                from
+            }
+        };
+        let place = (Arc::as_ptr(&from) as usize, src, len, level);
+        let at = match places.get(&place) {
+            Some(&at) => at,
+            None => {
+                if end + len as u64 > BETWEEN {
+                    return Err("too much at once");
+                }
+                if !mapped(src, src + len, &mut room) {
+                    return Err("not all of what it reads is mapped");
+                }
+                let at = end;
+                end = (end + len as u64).next_multiple_of(256);
+                places.insert(place, at);
+                at
+            }
+        };
+        let to = match does[i] {
+            Does::Copy { .. } => {
+                let Some(to) = hold(&writers, dst, dst + len)? else {
+                    // (One made for it is none of those refreshed.)
+                    if elsewhere(does, 0, dst, dst + len) {
+                        return Err("another host copy of what it writes is read");
+                    }
+                    not_asked = true;
+                    continue;
+                };
+                if elsewhere(does, Arc::as_ptr(&to) as usize, dst, dst + len) {
+                    return Err("another host copy of what it writes is read");
+                }
+                if !mapped(dst, dst + len, &mut room) {
+                    return Err("not all of what it writes is mapped");
+                }
+                // What the steps behind it read of it is in that host
+                // copy, or nowhere.
+                writers.push(Writer {
+                    shadow: Some(to.clone()),
+                    from: dst,
+                    to: dst + len,
+                    copy: true,
+                });
+                held.clear();
+                To::Copy(to, dst)
+            }
+            _ => match fill_to(runs, steps[i]) {
+                Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
+                Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
+                None => continue,
+            },
+        };
+        ops.push(Op {
+            from: (from, src),
+            len,
+            at,
+            level,
+            to,
+        });
+    }
+    Ok(Ops { ops, places, end, not_asked })
+}
+
+/// What `runs` copy and expand on the CPU, but for the steps `taken`.
+pub(super) fn early_bytes(runs: &[&HostList], taken: &dyn Fn((usize, usize)) -> bool) -> usize {
+    let of = |list: &&HostList| -> usize {
+        let at = std::ptr::from_ref::<HostList>(list) as usize;
+        let steps = list.deferred();
+        let bytes = steps.copies.iter().enumerate().map(|(i, step)| match *step {
+            Step::Copy(_, _, len) if !taken((at, i)) => len,
+            Step::Host(_, (from, to)) => to.saturating_sub(from),
+            _ => 0,
+        });
+        bytes.sum()
+    };
+    runs.iter().map(of).sum()
+}
+
+/// Why a submission is refused for [`early_bytes`] ([`known::MOST_EARLY`]).
+const TOO_MUCH_EARLY: &str = "more is copied on the CPU early than is looked at again";
 
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
@@ -767,7 +916,9 @@ pub(super) struct Taken {
     /// ([`late`]).
     sent: Vec<(usize, usize, u64)>,
     /// The fills of the submission done on the CPU: upload memory, place,
-    /// length ([`late`]).
+    /// length ([`late`]); without those that take bytes held ([`known`]),
+    /// and with the sources its copies at their place take, if there are any
+    /// of those.
     cpu: Vec<(usize, usize, usize)>,
     /// Where the fills of `sent` stand in its order: the last of those that
     /// read each place ([`Taken::copied_over`]).
@@ -2719,7 +2870,7 @@ impl Preparing {
     pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         #[cfg(test)]
         LOCKED.set(LOCKED.get() + 1);
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        crate::blocked::lock(&self.state, crate::blocked::Lane::CardSteps)
     }
 
     /// The lock, with no copy under way over any of `ranges`: one that is, is
@@ -2730,7 +2881,11 @@ impl Preparing {
             state.waiting += 1;
             #[cfg(test)]
             hook::at(hook::At::Waits);
+            #[cfg(feature = "diagnostics")]
+            let (waits, _part) = (std::time::Instant::now(), crate::blocked::part(crate::blocked::Part::Lock));
             state = self.done.wait(state).unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "diagnostics")]
+            crate::blocked::lane_ns(crate::blocked::Lane::CardSteps, waits.elapsed().as_nanos() as u64);
             state.waiting -= 1;
         }
         state
@@ -2938,6 +3093,12 @@ pub(super) mod hook {
         /// A compare is about to wait for a copy under way over its fill
         /// ([`super::Preparing::hold`]), the lock held.
         Waits,
+        /// Whether a submission waits is decided, and how its fills are
+        /// answered (`Host::submit`); the submission lock is held.
+        Decided,
+        /// The title bytes told of are taken, those that go up not yet
+        /// (`Host::submit`).
+        SendsTaken,
     }
 
     type Hook = Arc<dyn Fn(At) + Send + Sync>;
@@ -3218,7 +3379,7 @@ pub(super) fn keeps_sources(own: Option<&Taken>) -> Vec<(usize, usize)> {
 /// its landing (told by the landing's items, not by what the landing hands
 /// the compare).
 #[cfg(test)]
-static LANDINGS: Mutex<Vec<(Vec<(usize, usize)>, bool)>> = Mutex::new(Vec::new());
+pub(super) static LANDINGS: Mutex<Vec<(Vec<(usize, usize)>, bool)>> = Mutex::new(Vec::new());
 
 /// A landing of `items` begins ([`LANDINGS`]).
 #[cfg(test)]
@@ -3401,32 +3562,113 @@ impl Landing {
     }
 }
 
+/// What [`Host::card_steps`] does about a submission.
+#[derive(Default)]
+pub(super) struct Chosen {
+    pub(super) own: Option<Taken>,
+    pub(super) gated: Vec<gate::Fill>,
+    /// Fills that take bytes held, all of those on learned pages or none.
+    pub(super) forwards: Vec<known::Forward>,
+    pub(super) probe: Option<known::Probe>,
+}
+
+/// What the learning does, for [`known`]: whether it is on, and the switches
+/// that change what it holds back.
+pub(super) struct Learning {
+    pub(super) on: bool,
+    pub(super) gate: bool,
+    pub(super) own: bool,
+    pub(super) later: bool,
+}
+
+pub(super) fn learning() -> Learning {
+    Learning { on: late::on(), gate: gate::on(), own: late::spares_own(), later: late::spares_later() }
+}
+
+/// Tests: the page of `at` is learned, as the title's.
+#[cfg(test)]
+pub(super) fn learn_page(at: usize) {
+    late::learn(at, at + 1, "test", late::Seen::title(), &|_| false);
+}
+
+#[cfg(test)]
+pub(super) fn forget_pages() {
+    late::forget();
+}
+
+#[cfg(test)]
+pub(super) fn is_learned(at: usize) -> bool {
+    late::written(at, at + 1)
+}
+
+/// Tests: submissions that waited for a learned page, in all.
+#[cfg(test)]
+pub(super) fn waited() -> u64 {
+    late::COUNTS[2].load(Ordering::Relaxed)
+}
+
+/// What each flight in the air left known, in the queue's order: those being
+/// landed first.
+fn in_the_air(line: &Line) -> Vec<Option<Arc<known::Known>>> {
+    let flying = line.line.iter().filter_map(|l| if let Late::Run(flight) = l { Some(flight.known.clone()) } else { None });
+    line.landing_known.iter().cloned().chain(flying).collect()
+}
+
+/// Where all fills of `runs` on learned pages take their bytes ([`known`]).
+fn held_fills(flights: &[Option<Arc<known::Known>>], runs: &[&HostList]) -> Result<Vec<known::Forward>, known::Refused> {
+    let env = known::Env {
+        learned: &|src, len| late::written(src, src + len),
+        source: &|src, len| late::written(src, src + len) || known::late_source(src, len),
+        read: &|src, to| read_into(src as *const u8, to),
+        in_place: &known::in_place,
+        bad: &known::bad,
+    };
+    known::decide(known::standing(flights), &known::views(runs), &env)
+}
+
 impl Host {
     /// With flights in the air: if what keeps `runs` from being prepared
     /// now is reads of title memory that can all be done on the card
     /// ([`stage`]), the list that does them. `None` if nothing is in the
     /// way or the old wait is due. Under the submission lock.
-    pub(super) fn card_steps(&self, runs: &[&HostList]) -> (Option<Taken>, Vec<gate::Fill>) {
+    pub(super) fn card_steps(&self, runs: &[&HostList]) -> Chosen {
         if stage() == 0 || !relay_exact() {
-            return (None, Vec::new());
+            return Chosen::default();
         }
-        let (written, copies) = {
+        let mode = known::mode();
+        let (written, copies, flights) = {
             let line = line();
             if line.written.is_empty() {
-                return (None, Vec::new());
+                return Chosen::default();
             }
-            (line.written.clone(), copies(&line))
+            let flights = if mode == known::Mode::Off { Vec::new() } else { in_the_air(&line) };
+            (line.written.clone(), copies(&line), flights)
         };
         let looked = crate::timeline::span("steps on the card: whether in the way");
         if blocked_by(&written, runs, false).is_none() {
-            return (None, Vec::new());
+            return Chosen::default();
         }
         let read = copied_read(&copies, runs);
         looked.end();
+        let mut looked = known::Looked::default();
         let taken = if read {
+            // (Refused before its fills are looked at: counted all the same.)
+            if mode != known::Mode::Off && late::on() {
+                let fills = runs.iter().find_map(|list| {
+                    let learned = |step: &Step| match *step {
+                        Step::Fill(_, src, len, _) if late::written(src, src + len) => Some((src, len)),
+                        _ => None,
+                    };
+                    list.deferred().copies.iter().find_map(learned)
+                });
+                if let Some((src, len)) = fills {
+                    known::COUNTS[known::C::Looked as usize].fetch_add(1, Ordering::Relaxed);
+                    known::count(known::Refused { why: known::Why::Plan, src, len });
+                }
+            }
             Err("a copy done on the card is read through another host copy")
         } else {
-            self.take_steps(&written, runs)
+            self.take_steps(&written, runs, mode, &flights, &mut looked)
         };
         match taken {
             Ok(taken) => taken,
@@ -3435,18 +3677,35 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 refused(why);
                 let _ = why;
-                (None, Vec::new())
+                if let Some(refused) = looked.refused {
+                    known::count(refused);
+                    if why != WRITTEN_LATE {
+                        late::COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Chosen { probe: looked.probe, ..Chosen::default() }
             }
         }
     }
 
-    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<(Option<Taken>, Vec<gate::Fill>), &'static str> {
+    /// `mode`, `flights`: how fills take bytes held, and what each flight
+    /// ahead left of them ([`known`]); `looked`: what came of that, where the
+    /// submission waits.
+    fn take_steps(
+        &self,
+        written: &[(usize, usize)],
+        runs: &[&HostList],
+        mode: known::Mode,
+        flights: &[Option<Arc<known::Known>>],
+        looked: &mut known::Looked,
+    ) -> Result<Chosen, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (mut does, steps) = does_of(written, runs);
         // Every fill of the submission, taken or not: one done on the CPU is
         // done now too, not after the wait ([`late`]). With the gate such a
         // fill stays on the CPU and is done again when the gate opens.
         let mut gated: Vec<gate::Fill> = Vec::new();
+        let mut forwards: Vec<known::Forward> = Vec::new();
         if late::on() {
             let gate = gate::on();
             for (k, d) in does.iter_mut().enumerate() {
@@ -3455,7 +3714,30 @@ impl Host {
                     continue;
                 };
                 let card = *asked;
+                if !gate && mode != known::Mode::Off {
+                    if forwards.is_empty() {
+                        known::COUNTS[known::C::Looked as usize].fetch_add(1, Ordering::Relaxed);
+                        match held_fills(flights, runs) {
+                            Ok(found) => {
+                                // (For now: what comes after this may refuse.)
+                                looked.refused = found.first().map(|f| known::Refused { why: known::Why::Plan, src: f.src, len: f.len });
+                                forwards = found;
+                            }
+                            Err(refused) => looked.refused = Some(refused),
+                        }
+                    }
+                    if mode == known::Mode::On && forwards.iter().any(|f| f.step == steps[k]) {
+                        *d = Does::Known;
+                        continue;
+                    }
+                }
                 if !gate {
+                    if mode == known::Mode::Shadow && !forwards.is_empty() {
+                        looked.probe = self.probe(written, runs, forwards);
+                        if looked.probe.is_some() {
+                            looked.refused = None;
+                        }
+                    }
                     late::COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     late::refused(page, *src, *len, card);
                     return Err(WRITTEN_LATE);
@@ -3486,17 +3768,22 @@ impl Host {
                 return Err(why);
             }
         };
-        if chosen.is_empty() {
+        let taken: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>> =
+            chosen.iter().map(|&(i, _)| steps[i]).collect();
+        if !forwards.is_empty() && early_bytes(runs, &|step| taken.contains(&step)) > known::MOST_EARLY {
+            return Err(TOO_MUCH_EARLY);
+        }
+        if chosen.is_empty() && forwards.is_empty() {
             // Nothing for the card: with fills behind the gate the wait is
             // spared only if nothing else is in the flights' way.
             if !gated.is_empty() && blocked_by_but(written, runs, false, &|src, len| late::written(src, src + len)).is_some() {
                 late::COUNTS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 gated.clear();
             }
-            return Ok((None, gated));
+            return Ok(Chosen { gated, ..Chosen::default() });
         }
         spent.next("steps on the card: what holds their bytes");
-        let mut writers = {
+        let writers = {
             let line = line();
             let mut all = writers(&line.line);
             all.extend(line.landing.iter().map(|w| Writer {
@@ -3505,83 +3792,7 @@ impl Host {
             }));
             all
         };
-        let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
-        // The places read (host copy, address, bytes, level): where in the
-        // buffer between their bytes are.
-        let mut places: HashMap<(usize, usize, usize, u32), u64> = HashMap::default();
-        // Some 2,800 fills a frame, of a few hundred places: what holds each
-        // is looked for once, as long as no copy is added to the writers.
-        let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
-        let mut room = HashMap::default();
-        let mut end = 0u64;
-        for &(i, level) in &chosen {
-            let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
-                continue;
-            };
-            let (Does::Copy { len, .. } | Does::Fill { len, .. }) = does[i] else {
-                continue;
-            };
-            if len == 0 {
-                return Err("nothing to read");
-            }
-            let from = match held.get(&(src, len)) {
-                Some(from) => from.clone(),
-                None => {
-                    let from = holder(&writers, src, src + len)?;
-                    held.insert((src, len), from.clone());
-                    from
-                }
-            };
-            let place = (Arc::as_ptr(&from) as usize, src, len, level);
-            let at = match places.get(&place) {
-                Some(&at) => at,
-                None => {
-                    if end + len as u64 > BETWEEN {
-                        return Err("too much at once");
-                    }
-                    if !mapped(src, src + len, &mut room) {
-                        return Err("not all of what it reads is mapped");
-                    }
-                    let at = end;
-                    end = (end + len as u64).next_multiple_of(256);
-                    places.insert(place, at);
-                    at
-                }
-            };
-            let to = match does[i] {
-                Does::Copy { .. } => {
-                    let to = holder(&writers, dst, dst + len)?;
-                    if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
-                        return Err("another host copy of what it writes is read");
-                    }
-                    if !mapped(dst, dst + len, &mut room) {
-                        return Err("not all of what it writes is mapped");
-                    }
-                    // What the steps behind it read of it is in that host
-                    // copy, or nowhere.
-                    writers.push(Writer {
-                        shadow: Some(to.clone()),
-                        from: dst,
-                        to: dst + len,
-                        copy: true,
-                    });
-                    held.clear();
-                    To::Copy(to, dst)
-                }
-                _ => match fill_to(runs, steps[i]) {
-                    Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
-                    Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
-                    None => continue,
-                },
-            };
-            ops.push(Op {
-                from: (from, src),
-                len,
-                at,
-                level,
-                to,
-            });
-        }
+        let Ops { ops, mut places, end, .. } = ops(&does, &steps, &chosen, runs, writers, &|w, from, to| holder(w, from, to).map(Some))?;
         spent.next("steps on the card: the list");
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
@@ -3614,7 +3825,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
-        for level in 0..=levels {
+        for level in (0..=levels).filter(|_| !ops.is_empty() || forwards.is_empty()) {
             let mut reads = Vec::new();
             let mut writes = Vec::new();
             for op in ops.iter().filter(|op| op.level == level) {
@@ -3688,38 +3899,117 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
-        let steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>> =
-            chosen.iter().map(|&(i, _)| steps[i]).collect();
+        let steps = taken;
         // The fills left to the CPU: done when the submission is prepared,
         // now, into upload memory that holds them until its lists are reset.
         let mut cpu = Vec::new();
         let mut cpu_at = Vec::new();
+        let held: std::collections::HashSet<(usize, usize)> = forwards.iter().map(|f| f.step).collect();
         if late::on() {
             for list in runs {
                 let at = std::ptr::from_ref::<HostList>(list) as usize;
                 for (i, step) in list.deferred().copies.iter().enumerate() {
-                    if let &Step::Fill(dst, src, len, _) = step
-                        && !steps.contains(&(at, i))
-                    {
-                        cpu.push((dst, src, len));
-                        let gated = gated.iter().any(|g| g.0 == dst);
-                        cpu_at.push(if gated { (usize::MAX, usize::MAX) } else { in_order((at, i)) });
+                    match step {
+                        &Step::Fill(dst, src, len, _) if !steps.contains(&(at, i)) && !held.contains(&(at, i)) => {
+                            cpu.push((dst, src, len));
+                            let gated = gated.iter().any(|g| g.0 == dst);
+                            cpu_at.push(if gated { (usize::MAX, usize::MAX) } else { in_order((at, i)) });
+                        }
+                        // Taken now, not after the wait: one that the title
+                        // writes late is learned, and its submission waits
+                        // the next time ([`known::Why::Source`]).
+                        Step::Placed(p) if !forwards.is_empty() => {
+                            if let Some(from) = p.held_at() {
+                                cpu.push((from, p.src, p.len));
+                                cpu_at.push(in_order((at, i)));
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
         }
-        Ok((
-            Some(Taken {
-                own,
-                steps,
-                copied,
-                sent,
-                cpu,
-                sent_at,
-                cpu_at,
-            }),
-            gated,
-        ))
+        if !forwards.is_empty() {
+            known::taken(&forwards);
+        }
+        let taken = Taken {
+            own,
+            steps,
+            copied,
+            sent,
+            cpu,
+            sent_at,
+            cpu_at,
+        };
+        Ok(Chosen { own: Some(taken), gated, forwards, probe: None })
+    }
+
+    /// What `known`'s shadow keeps of a submission whose fills on learned
+    /// pages could take `forwards`, if the rest of it could go without the
+    /// wait too. Asks, and changes nothing: where no flight writes what a step
+    /// taken reads or writes, a host copy may have to be made, and that is not
+    /// asked.
+    fn probe(&self, written: &[(usize, usize)], runs: &[&HostList], forwards: Vec<known::Forward>) -> Option<known::Probe> {
+        let (mut does, steps) = does_of(written, runs);
+        for (k, d) in does.iter_mut().enumerate() {
+            if forwards.iter().any(|f| f.step == steps[k]) {
+                *d = Does::Known;
+            }
+        }
+        let chosen = plan(&does, stage(), placed_order(), &mut None).ok()?;
+        let writers = {
+            let line = line();
+            let mut all = writers(&line.line);
+            all.extend(line.landing.iter().map(|w| Writer { shadow: w.shadow.clone(), ..*w }));
+            all
+        };
+        let taken: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>> =
+            chosen.iter().map(|&(i, _)| steps[i]).collect();
+        if early_bytes(runs, &|step| taken.contains(&step)) > known::MOST_EARLY {
+            return None;
+        }
+        // (That no list of ours could be made is not asked.)
+        let not_asked = ops(&does, &steps, &chosen, runs, writers, &holder_now).ok()?.not_asked;
+        known::COUNTS[known::C::NotAsked as usize].fetch_add(u64::from(not_asked), Ordering::Relaxed);
+        let mut rest = Vec::new();
+        // What its steps wrote in title memory so far.
+        let mut wrote: Vec<(usize, usize)> = Vec::new();
+        let mut undone = std::collections::HashSet::new();
+        for list in runs {
+            let at = std::ptr::from_ref::<HostList>(list) as usize;
+            for (i, step) in list.deferred().copies.iter().enumerate() {
+                let (kind, (src, len)) = match step {
+                    &Step::Fill(_, src, len, _) if !forwards.iter().any(|f| f.step == (at, i)) && !taken.contains(&(at, i)) => {
+                        (known::Kind::Fill, (src, len))
+                    }
+                    &Step::Copy(_, src, len) if !taken.contains(&(at, i)) => (known::Kind::Copy, (src, len)),
+                    Step::Placed(p) if p.takes_source() => (known::Kind::Placed, (p.src, p.len)),
+                    Step::Texture(upload) => (known::Kind::Texture, upload.staging.memory()),
+                    &Step::Host(_, (from, to)) => (known::Kind::Host, (from, to.saturating_sub(from))),
+                    Step::Refresh(shadow, from, len) => {
+                        // Title bytes it would send under an answer.
+                        for f in &forwards {
+                            let (a, b) = (f.src.max(*from), (f.src + f.len).min(from + len));
+                            let start = shadow.span().0 as usize;
+                            if a < b && start <= a && known::would_undo(f, a, b, &shadow.card_held(a - start, b - a)) {
+                                undone.insert(f.step);
+                            }
+                        }
+                        (known::Kind::Refresh, (*from, *len))
+                    }
+                    _ => continue,
+                };
+                let behind = wrote.iter().any(|&w| meet(w, (src, src + len)));
+                rest.push(known::Early { kind, at: src, len, behind });
+                match step {
+                    &Step::Copy(dst, _, len) => wrote.push((dst, dst + len)),
+                    Step::Placed(p) => wrote.push((p.dst, p.dst + p.len)),
+                    _ => {}
+                }
+            }
+        }
+        known::COUNTS[known::C::Meanwhile as usize].fetch_add(undone.len() as u64, Ordering::Relaxed);
+        Some(known::Probe::new(forwards, &rest, written))
     }
 
     /// A list of ours open for recording, and its buffer.
@@ -3856,13 +4146,13 @@ pub(super) fn log(frames: f64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// The learned pages are the process's ([`late`]): the tests that learn
     /// some, one at a time, each from none (their memory may lie where the
     /// one before learned).
-    static LEARNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(in crate::host) static LEARNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn copy(dst: usize, src: usize, len: usize, asked: bool) -> Does {
         Does::Copy { dst, src, len, asked }
@@ -4220,6 +4510,8 @@ mod tests {
             own: None,
             texture_back_ranges: Vec::new(),
             did: Arc::new(did),
+            known: None,
+            later: None,
         })
     }
 
@@ -5800,6 +6092,121 @@ mod tests {
         assert_eq!(planned(&[placed(2000, 3000, Waits::Yes, true)]), []);
     }
 
+    /// A fill that takes bytes held reads and writes nothing: it is in
+    /// nobody's way and nobody in its. But its submission goes at once, also
+    /// with nothing for the card: what else reads early refuses it.
+    #[test]
+    fn a_fill_that_takes_bytes_held_is_in_no_ones_way_and_still_goes_early() {
+        use place::Waits;
+        let placed = |dst, src, waits, takes| Does::Placed { dst, src, len: 64, waits, takes };
+        let refused = |does: &[Does]| plan(does, 2, true, &mut None).err();
+        // Behind a copy at its place over its bytes: taken onto the card it
+        // was refused, answered not.
+        let over = placed(2000, 3000, Waits::ForReaders, true);
+        assert_eq!(refused(&[over, fill(2000, 64, true)]), Some(BEHIND_PLACED));
+        assert_eq!(planned(&[over, Does::Known]), []);
+        assert_eq!(planned(&[Does::Known, copy(9000, 8000, 16, true), Does::Known]), [(1, 0)]);
+        // A taken one beside it still is.
+        assert_eq!(refused(&[over, Does::Known, fill(2000, 64, true)]), Some(BEHIND_PLACED));
+        // What else reads early, with nothing for the card.
+        let landing = placed(2000, 3000, Waits::ForReaders, false);
+        let readers = [
+            fill(2032, 64, false),
+            stuck(2063, 1),
+            copy(7000, 1990, 11, false),
+            Does::Read { from: 1990, to: 2001, asked: false },
+            placed(5000, 2010, Waits::No, true),
+        ];
+        for reader in readers {
+            assert_eq!(refused(&[landing, reader]), None, "{reader:?}: waits as ever");
+            for does in [[Does::Known, landing, reader], [landing, Does::Known, reader], [landing, reader, Does::Known]] {
+                assert_eq!(refused(&does), Some(READ_EARLY), "{does:?}");
+            }
+            assert_eq!(refused(&[Does::Known, reader, landing]), None, "{reader:?} ahead");
+        }
+        for does in [[Does::Known, placed(2000, 3000, Waits::Yes, true)], [placed(2000, 3000, Waits::Yes, true), Does::Known]] {
+            assert_eq!(refused(&does), Some(TAKEN_EARLY));
+        }
+        assert!(refused(&[Does::Known, Does::Run]).is_some());
+        assert!(refused(&[Does::Known, Does::Read { from: 1, to: 2, asked: true }]).is_some());
+        assert!(refused(&[Does::Known, stuck(100, 8)]).is_none());
+        assert!(refused(&[Does::Known, Does::Fill { src: 100, len: 8, asked: true, to: false }]).is_some());
+    }
+
+    /// With fills answered, a plan that passes leaves nothing the wait would
+    /// have been for but those fills: of random submissions, every step on the
+    /// CPU that the old looks name (`blocked_by`, `place::read_by`) refuses.
+    #[test]
+    fn a_plan_with_answered_fills_leaves_nothing_the_wait_was_for() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut roll = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 9) % n
+        };
+        let (mut passed, mut refused) = (0, 0);
+        for case in 0..200_000 {
+            // What flights write.
+            let written = [(40usize, 60usize)];
+            let over = |a: usize, b: usize| touches(&written, a, b);
+            let mut does = vec![Does::Known];
+            for _ in 0..roll(6) {
+                let (a, b, n) = (roll(100) as usize, roll(100) as usize, 1 + roll(12) as usize);
+                does.push(match roll(6) {
+                    0 => Does::Copy { dst: a, src: b, len: n, asked: over(a, a + n) || over(b, b + n) },
+                    1 => Does::Fill { src: a, len: n, asked: over(a, a + n), to: roll(2) == 0 },
+                    2 => Does::Read { from: a, to: a + n, asked: over(a, a + n) },
+                    3 => Does::Known,
+                    _ => {
+                        let takes = roll(2) == 0;
+                        let source = over(b, b + n);
+                        let waits = match (source && takes, source || over(a, a + n)) {
+                            (true, _) => place::Waits::Yes,
+                            (_, true) => place::Waits::ForReaders,
+                            _ => place::Waits::No,
+                        };
+                        Does::Placed { dst: a, src: b, len: n, waits, takes }
+                    }
+                });
+            }
+            let Ok(chosen) = plan(&does, 2, true, &mut None) else {
+                refused += 1;
+                continue;
+            };
+            passed += 1;
+            let taken = |i: usize| chosen.iter().any(|c| c.0 == i);
+            let mut late: Vec<(usize, usize)> = Vec::new();
+            for (i, d) in does.iter().enumerate() {
+                let read = match *d {
+                    _ if taken(i) => None,
+                    Does::Copy { dst, src, len, .. } => {
+                        assert!(!over(dst, dst + len), "case {case}: {does:?}");
+                        Some((src, src + len))
+                    }
+                    Does::Fill { src, len, .. } => Some((src, src + len)),
+                    Does::Read { from, to, .. } => Some((from, to)),
+                    Does::Placed { src, len, takes: true, .. } => Some((src, src + len)),
+                    _ => None,
+                };
+                if let Some((from, to)) = read {
+                    assert!(!over(from, to), "case {case}, step {i} reads what flights write: {does:?}");
+                    assert!(!late.iter().any(|&l| meet(l, (from, to))), "case {case}, step {i} reads what lands later: {does:?}");
+                }
+                match *d {
+                    Does::Placed { dst, src, len, waits, .. }
+                        if waits != place::Waits::No || late.iter().any(|&l| meet(l, (src, src + len))) =>
+                    {
+                        late.push((dst, dst + len));
+                    }
+                    Does::Copy { dst, len, .. } if taken(i) => late.push((dst, dst + len)),
+                    _ => {}
+                }
+            }
+        }
+        assert!(passed > 20_000 && refused > 20_000, "{passed} passed, {refused} refused");
+    }
+
     /// What a taken copy writes is in title memory only at the landing. A
     /// copy at its place behind it that copies out of those bytes takes the
     /// old ones on the CPU (refused), or copies on the card and puts the old
@@ -6183,6 +6590,8 @@ mod tests {
             own: None,
             texture_back_ranges: vec![(100, 108)],
             did: Arc::default(),
+            known: None,
+            later: None,
         };
         let writers = writers(&[Late::Run(flight)]);
         assert_eq!(writers.len(), 1);

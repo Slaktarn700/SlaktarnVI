@@ -32,9 +32,18 @@
 //!   `VICTORY_RENDER_SCALE` replaces that constant (Series X; run res-4 at
 //!   1.0). FidelityFX's (+0x28ef680, Series S) multiplies by 1.0 on Series X,
 //!   2/3 on Series S; `VICTORY_FFX_SCALE` points its two loads at a constant
-//!   in its padding (as pull request #53 did). That one is not safe: at 0.5
-//!   on Series S (run res-6) FidelityFX's jitter phase count came back 0 and
-//!   the title divided by it (+0x28f03e8) 49 s in.
+//!   in its padding (as pull request #53 did). [`ffx_scale`] says which
+//!   values it takes and what is used instead of the others.
+//!
+//!   Its method clamps nothing (the title's own, +0x7e9440, takes 0.2 to 1).
+//!   At 0.5 on Series S with the console's DLL (run res-6, no host upscaler)
+//!   the title divided by a jitter phase count of 0 (+0x28f03e8) 49 s in. The
+//!   count, at +0x10c of the upscaler, is written by one query (0x10004) when
+//!   the context is made (+0x28ef1d0); the title looks at neither the
+//!   create's nor the query's code, so a create or a query that fails leaves
+//!   the 0 it began with. The formula itself, 8 x (output / render)^2, gives 0
+//!   only when the render is more than 2.8 times wider than the output. The
+//!   host's module (`victory_hle`'s fidelityfx) now always writes 1 or more.
 //! - **Upscaler.** `VICTORY_UPSCALER=<kind>` makes the picker return
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
 
@@ -78,15 +87,104 @@ pub fn parse_render_scale(spec: &str) -> Option<f32> {
     spec.trim().parse::<f32>().ok().filter(|s| (0.5..=1.0).contains(s))
 }
 
-/// `VICTORY_FFX_SCALE=<s>`, 0.5 to 1.0: FidelityFX's render scale (Series
-/// S). Crashed at 0.5 (run res-6); see the module's notes.
-pub fn asked_ffx_scale() -> Option<f32> {
-    let spec = std::env::var("VICTORY_FFX_SCALE").ok()?;
-    let scale = parse_render_scale(&spec);
-    if scale.is_none() {
-        eprintln!("VIctory: VICTORY_FFX_SCALE={spec}: expected 0.5 to 1.0");
+/// FidelityFX's smallest render scale with the host's upscaler: a third, the
+/// "Ultra Performance" of its presets.
+pub const FFX_MIN: f32 = 1.0 / 3.0;
+/// Its smallest without the host's upscaler (the console's DLL then runs;
+/// 0.5 itself crashed there once, run res-6) or with the output not known.
+pub const FFX_MIN_CONSOLE: f32 = 0.5;
+/// What is used for something that is no scale, and for one too low for the
+/// console's DLL: the title's own on Series S.
+pub const FFX_DEFAULT: f32 = 2.0 / 3.0;
+/// The smallest render size a scale below [`FFX_MIN_CONSOLE`] may give: the
+/// smallest the whole title was run at (1920x1080 at 0.5, host's upscaler).
+/// FidelityFX itself was tested at a third of every mode; what the title's
+/// own passes and pools do under this size is not known.
+pub const FFX_MIN_RENDER: (u32, u32) = (960, 540);
+
+/// The size FidelityFX's method (+0x28ef680) gives: each side times the
+/// scale as an f32, cut to a whole number.
+pub fn ffx_render_size(scale: f32, output: (u32, u32)) -> (u32, u32) {
+    ((output.0 as f32 * scale) as u32, (output.1 as f32 * scale) as u32)
+}
+
+/// The smallest scale allowed: for `output` (`None`: not known), with or
+/// without the host's upscaler.
+fn ffx_smallest(output: Option<(u32, u32)>, host: bool) -> f32 {
+    match output {
+        Some((w, h)) if host => {
+            let fits = (FFX_MIN_RENDER.0 as f32 / w as f32).max(FFX_MIN_RENDER.1 as f32 / h as f32);
+            fits.clamp(FFX_MIN, FFX_MIN_CONSOLE)
+        }
+        _ => FFX_MIN_CONSOLE,
     }
-    scale
+}
+
+/// The scale used for `VICTORY_FFX_SCALE=spec`, always one; and, if it is not
+/// the one asked for, why. (Without one the title would render FidelityFX at
+/// the full output size on Series X, the opposite of a low scale.)
+///
+/// A third written short (0.333, 0.3333) is the third: 3840x2160 then gives
+/// 1280x720, not 1279x719.
+pub fn ffx_scale(spec: &str, output: Option<(u32, u32)>, host: bool) -> (f32, Option<String>) {
+    let Some(asked) = spec.trim().parse::<f32>().ok().filter(|s| s.is_finite() && *s > 0.0) else {
+        return (FFX_DEFAULT, Some("not a scale above 0".into()));
+    };
+    if asked > 1.0 {
+        return (1.0, Some("above 1".into()));
+    }
+    let asked = if (asked - FFX_MIN).abs() < 0.0005 { FFX_MIN } else { asked };
+    let smallest = ffx_smallest(output, host);
+    if asked >= smallest {
+        return (asked, None);
+    }
+    if !host {
+        // Not 0.5: the value that crashed with the console's DLL.
+        return (FFX_DEFAULT, Some("below 0.5 without the host's upscaler (VICTORY_FIDELITYFX_DIR)".into()));
+    }
+    let why = if asked < FFX_MIN {
+        "below a third".into()
+    } else if let Some((w, h)) = output {
+        let (rw, rh) = ffx_render_size(asked, (w, h));
+        format!("{rw}x{rh} for an output of {w}x{h}, under {}x{}", FFX_MIN_RENDER.0, FFX_MIN_RENDER.1)
+    } else {
+        "below 0.5 with no accepted VICTORY_OUTPUT".into()
+    };
+    (smallest, Some(why))
+}
+
+/// `VICTORY_FFX_SCALE=<s>`: FidelityFX's render scale, [`ffx_scale`]'s rules;
+/// what is used instead of another value is said. `None` if unset.
+pub fn asked_ffx_scale(output: Option<(u32, u32)>, host: bool) -> Option<f32> {
+    let spec = std::env::var("VICTORY_FFX_SCALE").ok()?;
+    let (scale, instead) = ffx_scale(&spec, output, host);
+    if let Some(why) = instead {
+        tracing::warn!(asked = spec, why, used = scale, "resolution: VICTORY_FFX_SCALE not taken as asked; the upscaler stays on at another scale");
+        eprintln!("VIctory: VICTORY_FFX_SCALE={spec}: {why}; the upscaler stays on at {scale}");
+    }
+    if !host && scale <= FFX_MIN_CONSOLE {
+        tracing::warn!(scale, "resolution: without the host's upscaler the title crashed at this scale once (run res-6)");
+    }
+    Some(scale)
+}
+
+/// Sites written by [`apply_asked`]: bit 0 [`FFX_SCALE`], bit 1 [`PICKER`].
+static WRITTEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether [`FFX_SCALE`] was written.
+pub fn ffx_scale_written() -> bool {
+    WRITTEN.load(std::sync::atomic::Ordering::Relaxed) & 1 != 0
+}
+
+/// Whether [`PICKER`] was written.
+pub fn picker_written() -> bool {
+    WRITTEN.load(std::sync::atomic::Ordering::Relaxed) & 2 != 0
+}
+
+/// Whether the picker may be written: not to FidelityFX when a scale was asked
+/// for and could not be (it would render at the full output size).
+fn picker_allowed(kind: u32, scale_asked: bool, scale_written: bool) -> bool {
+    kind != 7 || !scale_asked || scale_written
 }
 
 /// `VICTORY_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
@@ -290,15 +388,16 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 }
 
 /// Applies what the switches ask for; a line each in the log and on
-/// standard output.
+/// standard output. `host_ffx`: the host's upscaler serves the title's.
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
 #[cfg(windows)]
-pub unsafe fn apply_asked(base: usize, size: usize) {
+pub unsafe fn apply_asked(base: usize, size: usize, host_ffx: bool) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
-    if let Some((w, h)) = asked_output() {
+    let output = asked_output();
+    if let Some((w, h)) = output {
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
         if (w, h) != (3840, 2160) {
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
@@ -307,16 +406,28 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     if let Some(s) = asked_render_scale() {
         asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
     }
-    if let Some(s) = asked_ffx_scale() {
+    let scale = asked_ffx_scale(output, host_ffx);
+    if let Some(s) = scale {
         asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
     }
-    if let Some(kind) = asked_upscaler() {
+    let kind = asked_upscaler();
+    if let Some(kind) = kind {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
     }
     for (site, code, value) in asked {
+        let offset = format!("{:#x}", site.at);
+        // The scale comes before it.
+        if site.at == PICKER.at && !picker_allowed(kind.unwrap_or(0), scale.is_some(), ffx_scale_written()) {
+            tracing::warn!(site = %offset, what = site.what, "resolution: not patched, the render scale that goes with it could not be; the title's own choice stays");
+            println!("resolution: {} ({value}) at title+{offset}: left alone without its render scale", site.what);
+            continue;
+        }
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, &code) };
-        let offset = format!("{:#x}", site.at);
+        if done == Patched::Done {
+            let bit = if site.at == FFX_SCALE.at { 1 } else if site.at == PICKER.at { 2 } else { 0 };
+            WRITTEN.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        }
         match done {
             Patched::Done => tracing::info!(site = %offset, what = site.what, value, "resolution: patched"),
             Patched::Differs => tracing::warn!(site = %offset, what = site.what, "resolution: not patched, the title's bytes there are not the ones expected (another build?)"),
@@ -341,6 +452,113 @@ mod tests {
         assert_eq!(parse_render_scale("1"), Some(1.0));
         assert_eq!(parse_render_scale("0.4"), None);
         assert_eq!(parse_render_scale("1.5"), None);
+    }
+
+    /// The launcher's scales (name, as it writes it, the preset's ratio).
+    const LAUNCHER: [(&str, f64); 5] = [("1", 1.0), ("0.6667", 1.5), ("0.5882", 1.7), ("0.5", 2.0), ("0.3333", 3.0)];
+
+    /// Each at each output size: passed through, or the smallest that fits
+    /// where a third would be too small, and then said.
+    #[test]
+    fn the_launchers_scales_pass_through() {
+        for output in MODES {
+            for (spec, ratio) in LAUNCHER {
+                let (scale, instead) = ffx_scale(spec, Some(output), true);
+                let small = spec == "0.3333" && output.1 < 2160;
+                if small {
+                    assert_eq!(scale, if output.1 == 1440 { 0.375 } else { 0.5 }, "{output:?}");
+                    assert!(instead.unwrap().contains("under 960x540"));
+                    continue;
+                }
+                assert_eq!(instead, None, "{spec} {output:?}");
+                assert!((f64::from(scale) - 1.0 / ratio).abs() < 1e-4, "{spec}: {scale}");
+                let (w, h) = ffx_render_size(scale, output);
+                // Within a pixel of the preset's size, never 0, never larger.
+                assert!((f64::from(w) - f64::from(output.0) / ratio).abs() <= 1.01, "{spec} {output:?}: {w}");
+                assert!((f64::from(h) - f64::from(output.1) / ratio).abs() <= 1.01, "{spec} {output:?}: {h}");
+                assert!(w >= 640 && h >= 360 && w <= output.0 && h <= output.1);
+            }
+        }
+        // As seen in the logs of runs (1440p), and the third, exact.
+        assert_eq!(ffx_render_size(0.6667, (2560, 1440)), (1706, 960));
+        assert_eq!(ffx_render_size(0.5882, (2560, 1440)), (1505, 847));
+        assert_eq!(ffx_render_size(0.5, (2560, 1440)), (1280, 720));
+        for (output, render) in [((1920, 1080), (960, 540)), ((2560, 1440), (960, 540)), ((3840, 2160), (1280, 720))] {
+            assert_eq!(ffx_render_size(ffx_scale("0.3333", Some(output), true).0, output), render);
+        }
+    }
+
+    /// A scale always comes out, inside the bounds, whatever is asked.
+    #[test]
+    fn a_scale_not_taken_is_replaced_and_said() {
+        let hd = Some((3840, 2160));
+        let said = |spec: &str, output, host| {
+            let (scale, why) = ffx_scale(spec, output, host);
+            (scale, why.unwrap_or_else(|| panic!("{spec}: taken as {scale}")))
+        };
+        for (spec, scale, why) in [
+            ("0.3", FFX_MIN, "below a third"),
+            ("0.332", FFX_MIN, "below a third"),
+            ("0.0001", FFX_MIN, "below a third"),
+            ("1.0001", 1.0, "above 1"),
+            ("2", 1.0, "above 1"),
+            ("0", FFX_DEFAULT, "not a scale"),
+            ("-1", FFX_DEFAULT, "not a scale"),
+            ("nan", FFX_DEFAULT, "not a scale"),
+            ("inf", FFX_DEFAULT, "not a scale"),
+            ("", FFX_DEFAULT, "not a scale"),
+            ("half", FFX_DEFAULT, "not a scale"),
+        ] {
+            let (got, reason) = said(spec, hd, true);
+            assert_eq!(got, scale, "{spec}");
+            assert!(reason.contains(why), "{spec}: {reason}");
+        }
+        assert_eq!(FFX_DEFAULT, 0.666_666_7);
+        // Whatever is asked, where the output is known: a size FidelityFX's
+        // method gives that is no smaller than 0.5's at the smallest mode.
+        for output in MODES {
+            for step in -100..3000 {
+                for host in [true, false] {
+                    let (scale, _) = ffx_scale(&format!("{}", step as f32 / 1000.0), Some(output), host);
+                    let (w, h) = ffx_render_size(scale, output);
+                    assert!((640..=output.0).contains(&w) && (360..=output.1).contains(&h), "{step} {output:?}: {w}x{h}");
+                    // Below 0.5 only sizes the title was run at.
+                    assert!(scale >= 0.5 || (host && w >= 960 && h >= 540), "{step} {output:?}: {w}x{h}");
+                }
+            }
+        }
+        // No host upscaler, or an output not known: nothing below 0.5.
+        for spec in ["0.3333", "0.49", "0.1"] {
+            // Not 0.5, which crashed there.
+            assert_eq!(said(spec, hd, false).0, FFX_DEFAULT);
+        }
+        assert!(said("0.3333", hd, false).1.contains("VICTORY_FIDELITYFX_DIR"));
+        assert_eq!(said("0.3333", None, true).0, 0.5);
+        assert!(said("0.49", None, true).1.contains("VICTORY_OUTPUT"));
+        // The bounds themselves.
+        assert_eq!(ffx_scale("0.5", None, false), (0.5, None));
+        assert_eq!(ffx_scale("1.0", None, false), (1.0, None));
+        assert_eq!(ffx_scale(" 0.333 ", hd, true), (FFX_MIN, None));
+        assert_eq!(ffx_scale("0.334", hd, true), (0.334, None));
+        assert_eq!(ffx_scale("0.4", hd, true), (0.4, None));
+        // Judged by the size it gives, replaced by the nearest that fits.
+        let (qhd, small) = (Some((2560, 1440)), Some((1664, 936)));
+        assert_eq!(ffx_scale("0.4", qhd, true), (0.4, None));
+        assert_eq!(ffx_scale("0.375", qhd, true), (0.375, None));
+        let (scale, why) = said("0.37", qhd, true);
+        assert_eq!(scale, 0.375);
+        assert_eq!(why, "947x532 for an output of 2560x1440, under 960x540");
+        assert_eq!(said("0.4", small, true).0, 0.5);
+        assert_eq!(said("0.1", qhd, true).0, 0.375);
+    }
+
+    /// FidelityFX is not picked without the scale asked for.
+    #[test]
+    fn the_picker_goes_with_its_scale() {
+        assert!(picker_allowed(7, true, true));
+        assert!(!picker_allowed(7, true, false));
+        assert!(picker_allowed(7, false, false));
+        assert!(picker_allowed(6, true, false));
     }
 
     /// The calls and loads in the bytes compared are the ones the

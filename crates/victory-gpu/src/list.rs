@@ -214,7 +214,11 @@ impl Detached {
     /// fps (session 7900-play, 2026-11-27).
     pub(crate) fn release_tables(&mut self) {
         if early_tables() {
-            self._state.tables_done();
+            if tables_once() {
+                self._state.slots_done();
+            } else {
+                self._state.tables_done();
+            }
         }
     }
 
@@ -230,6 +234,13 @@ impl Detached {
 #[cfg(windows)]
 fn early_tables() -> bool {
     crate::toggled!("VICTORY_EARLY_TABLES")
+}
+
+/// Dynamic slots of lists that ran go back many at a time (on unless
+/// `VICTORY_TABLES_ONCE=0`: table by table, each behind the allocator's lock).
+#[cfg(windows)]
+fn tables_once() -> bool {
+    crate::toggled!("VICTORY_TABLES_ONCE")
 }
 
 /// A host list that has run and waits to be used again, and the bytes of
@@ -895,6 +906,8 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     }
     if list.place_copy(to as usize, from as usize, len) {
         with_state(this, |_, state| state.copied());
+    } else if crate::host::HostList::late_size_copy(to as usize, from as usize, len) {
+        list.defer_write(to, crate::queue::Written::From(from as u64), len);
     } else {
         list.defer_copy(to, from, len);
     }
@@ -972,6 +985,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // Depth textures shaders also write: what they wrote, first.
             list.twin_use(dst, false, true);
             list.twin_use(src, false, false);
+            if !same {
+                crate::texture::before_card_copy(dst);
+                crate::texture::card_copies(list, dst, crate::texture::EVERY_SUB, crate::texture::EVERY_SUB);
+            }
             // A destination made level by level gets its levels' memory
             // ahead of this list (`crate::tiles`).
             crate::texture::card_writes(list, dst, to, None);
@@ -1157,13 +1174,21 @@ extern "system" fn copy_texture_region(
             Ok("title") => 1,
             _ => 2,
         });
-        if over != 0 && crate::texture::title_written(to) && !crate::texture::host_wrote(dst.resource as usize) {
-            // One a list uploaded, or a draw sampled, holds the title's.
-            if over == 2 && !list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource) {
+        // (An upload of its own queue still on its way would land on it.)
+        crate::texture::before_card_copy(dst.resource);
+        let mut zeroed = false;
+        let fills = over != 0 && crate::texture::title_written(to);
+        let copied_into = crate::texture::host_wrote(dst.resource as usize);
+        if fills && !copied_into {
+            // One a draw read through a table, or a copy read, holds the
+            // title's. The pass over the textures picked by index alone does
+            // not keep them: its upload is in this list's prelude, ahead of
+            // the zeros, as that of an earlier list is.
+            if over == 2 && !crate::texture::keeps_title(list, dst.resource) {
                 if let Some(host) = crate::host::host() {
                     ensure_state(list, dst.resource, COPY_DEST);
                     let _ = list.first_use(dst.resource as usize);
-                    crate::texture::zeros(list, host, to);
+                    zeroed = crate::texture::zeros(list, host, to);
                 }
             } else {
                 crate::texture::upload(list, dst.resource, to);
@@ -1172,6 +1197,16 @@ extern "system" fn copy_texture_region(
             if list.used(dst.resource as usize) {
                 ensure_state(list, dst.resource, COPY_SOURCE);
             }
+        } else if fills
+            && !same
+            && crate::texture::waits_for_fill(list, dst.resource)
+            && (over == 1 || crate::texture::keeps_title(list, dst.resource))
+            && crate::texture::upload_under(list, dst.resource)
+        {
+            // Another list recorded the first copy, with the title's bytes
+            // under it, and was not submitted yet: this one may run before
+            // it, so it brings them too.
+            ensure_state(list, dst.resource, COPY_SOURCE);
         }
         // A destination made level by level gets the level's memory ahead
         // of this list (`crate::tiles`): the title's bake copies each level
@@ -1179,6 +1214,11 @@ extern "system" fn copy_texture_region(
         // a copy into a level without memory is dropped.
         crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
         crate::texture::host_written(dst.resource);
+        if zeroed {
+            crate::texture::card_copies(list, dst.resource, crate::texture::EVERY_SUB, crate::texture::EVERY_SUB);
+        } else if !same {
+            crate::texture::card_copies(list, dst.resource, crate::texture::sub_bit(dst.footprint.offset as u32), 0);
+        }
         if same {
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
@@ -1335,6 +1375,7 @@ extern "system" fn resolve(
         // Depth textures shaders also write: what they wrote, first.
         list.twin_use(dst, false, true);
         list.twin_use(src, false, false);
+        crate::texture::before_card_copy(dst);
         // As for a copy (`crate::tiles`).
         crate::texture::card_writes(list, dst, to, Some(dst_sub));
         ensure_state(list, dst, RESOLVE_DEST);
@@ -1345,6 +1386,9 @@ extern "system" fn resolve(
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
+            let whole = dst_sub < crate::texture::SUBS - 1 && a.Width <= b.Width && a.Height <= b.Height;
+            let sub = crate::texture::sub_bit(dst_sub);
+            crate::texture::card_copies(list, dst, sub, if whole { sub } else { 0 });
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
@@ -2098,6 +2142,12 @@ impl ValueWait {
         (self.address as usize, if self.wide { 8 } else { 4 })
     }
 
+    /// The value it is compared with.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    pub(crate) fn wanted(&self) -> u64 {
+        self.reference
+    }
+
     /// Whether the wait is met with `value` at its address (its low half
     /// for a 32-bit wait).
     pub(crate) fn holds_for(&self, value: u64) -> bool {
@@ -2296,12 +2346,48 @@ static GROUP_NOTES: std::sync::Mutex<Option<std::collections::HashMap<[u32; 5], 
 /// barrier's sync before or after is NONE.)
 static GROUP_CALLS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Whether `VICTORY_GROUP_NOTES` is set at all, and to 1: read once (each
+/// group call asked the system, and allocated the answer).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn group_notes() -> (bool, bool) {
+    static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(test)]
+        GROUP_NOTES_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let value = std::env::var_os("VICTORY_GROUP_NOTES");
+        (value.is_some(), value.is_some_and(|v| v == "1"))
+    })
+}
+
+/// Tests: how often the variable was read.
+#[cfg(all(windows, test, feature = "diagnostics"))]
+static GROUP_NOTES_READ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(all(windows, test, feature = "diagnostics"))]
+mod group_note_tests {
+    /// A thousand group calls read the variable once, and allocate nothing.
+    #[test]
+    fn the_variable_is_read_once() {
+        let made = || crate::copystat::MADE_IN_TEST.get();
+        super::group_note(1, std::ptr::null());
+        let before = made();
+        for _ in 0..1000 {
+            super::group_note(1, std::ptr::null());
+        }
+        assert_eq!(made(), before, "blocks made");
+        // (The counting sees what asking the system makes.)
+        let _asked = std::hint::black_box(std::env::var_os("VICTORY_GROUP_NOTES"));
+        assert!(made() > before);
+        assert_eq!(super::GROUP_NOTES_READ.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+}
+
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(super) fn group_note(count: u32, groups: *const u8) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     GROUP_CALLS[usize::from(!groups.is_null())].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if std::env::var_os("VICTORY_GROUP_NOTES").is_some() && !groups.is_null() && TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+    let (set, on) = group_notes();
+    if set && !groups.is_null() && TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
         let words: Vec<String> = if !groups.is_null() && crate::texture::committed(groups, 32) {
             // SAFETY: 32 bytes there (just checked).
             (0..8).map(|i| format!("{:#x}", unsafe { groups.cast::<u32>().add(i).read_unaligned() })).collect()
@@ -2310,7 +2396,7 @@ pub(super) fn group_note(count: u32, groups: *const u8) {
         };
         tracing::info!(count, groups = ?groups, words = words.join(" "), "a barrier group call");
     }
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_GROUP_NOTES").is_some_and(|v| v == "1")) || groups.is_null() || count > 64 {
+    if !on || groups.is_null() || count > 64 {
         return;
     }
     // Global 16 bytes a barrier, texture 64, buffer 40 (the PC's layouts).
@@ -2601,6 +2687,9 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 #[cfg(all(test, windows))]
 mod factory_pool_tests;
+
+#[cfg(all(windows, test))]
+mod order_tests;
 
 #[cfg(test)]
 mod tests {

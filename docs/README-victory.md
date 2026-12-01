@@ -77,7 +77,7 @@ the frame now is the one thread that submits the title's work to the card
 | `VICTORY_PORT_CONSTANTS=1` | The title's 174 MB constants heap is read by the card where the title writes it: no uploads, no fills |
 | `VICTORY_PORT_DESCRIPTORS=1` | The title's descriptor-table stores are patched (byte-checked) to report the slots they write, instead of a scan of ~600,000 slots a frame |
 | `VICTORY_PORT_CBV=1` | Translated shaders read constant buffers in place as raw bytes (~22,000 fills a frame to none; -4.7 ms) |
-| `VICTORY_PORT_GUARD=1` | The write guards' lock is shared by faults and refreshes, with a claim per 64 KiB block; the submission's planning runs beside it (title threads' waits 29 ms to ~2 ms a frame; -2 ms) |
+| `VICTORY_PORT_GUARD=0` | Off (on by default): the write guards' lock is shared by faults and refreshes, with a claim per 64 KiB block; the submission's planning runs beside it (title threads' waits 29 ms to ~2 ms a frame; -2 ms) |
 | `VICTORY_PORT_JOURNAL=1` | The heaps' records are asked for at the title's submit, and the journal's notes are split into 64 parts with locks of their own (the submit thread's waits ~5 ms + 1 ms to ~0.3 ms; -1 to -3 ms) |
 
 ### Other switches
@@ -89,8 +89,9 @@ the frame now is the one thread that submits the title's work to the card
 | `VICTORY_FRAME_INTERVAL_MS=16.667` | Lets the title go above 30 fps (menus and videos reach 60; the game's clock stays right) |
 | `VICTORY_BINK_TICK_CLOCK=0` | Turns off the clock that steps Bink's videos with the frame clock's ticks (on by default: without it a 30 fps video judders, held 1, 2 or 3 frames) |
 | `VICTORY_AMBIENT_SETTLE` | How fast light settles after walking indoors (on by default, `250,3`; `0` turns it off) |
+| `VICTORY_KEY_GUIDE=1` | Shows the key guide (the pad's button, the key and what it does, lower right corner) for the first 15 s and the layout's name for 4 s when it changes; `always` shows it until `F1` hides it. Unless it is `0`, the name of the key layout shows for 4 s when the layout changes (`layout` or unset: that alone). The rows come with `VICTORY_KBM=1`. `F1` shows and hides the guide with or without it; the numbers' panel is `VICTORY_PANEL=1` |
 | `VICTORY_TEXTURE_STORE=1` | Converted textures kept between runs (about 8 ms a frame for now: off) |
-| `VICTORY_KBM_PC=1` | Optional PC-style keyboard and mouse mapping on the stand-in pad: `F2` or `` ` `` (`~`) toggles mouse-look and auto-hides the cursor while locked (`Esc`/`P`/focus loss unlocks and restores it), LMB/RMB = RT/LT, MMB/`C` = R3, `Shift` = A, `Space` = X, `R` = B, `F` = Y, `Tab` = LB, `Q` = RB, `Ctrl` = L3, `E` = D-pad Right, `V` = View. Tune with `VICTORY_MOUSE_SENS` (default `1.0`) and `VICTORY_MOUSE_INVERT_Y=1` (or pass via `scripts\play.ps1 -More @{VICTORY_KBM_PC='1'}`) |
+| `VICTORY_KBM=1` | Keyboard and mouse as the pad (`VICTORY_KBM_PC=1`: the old name): click into the window to hold the mouse, `Esc`, `Alt+Tab` or `F2` frees it. On foot: `WASD`, `Shift` sprint, `Space` jump, `Ctrl` crouch, `Q` cover, `R` reload, `F` enter, `Tab` weapon wheel, left and right mouse fire and aim. Vehicle: `W`/`S` accelerate and brake, `Space` handbrake. `Caps Lock` changes between the two by hand. Tune with `VICTORY_MOUSE_SENS` and more; own keys in `keys.txt`: [docs/keyboard-mouse.md](docs/keyboard-mouse.md) |
 
 What is known to be wrong:
 
@@ -161,8 +162,13 @@ In short; the reasons and the measurements are in [docs/findings.md](docs/findin
 - **Series X can upscale with AMD FidelityFX on the host** (diagnostics build):
   `VICTORY_UPSCALER=7` switches the title's upscaler to it and
   `VICTORY_FFX_SCALE=<scale>` sets the render scale (`0.5` renders 1080p for a
-  4K output). Run with `--console series-x` and point `VICTORY_FIDELITYFX_DIR`
-  at the FidelityFX SDK's `Kits/FidelityFX/signedbin` folder.
+  4K output). It takes 0.5 to 1, and below 0.5 down to `0.3333` where the
+  render stays at 960x540 or more with `VICTORY_OUTPUT` set: all of that at
+  3840x2160, 0.375 at 2560x1440. A third was tested with FidelityFX alone, not
+  yet run in the title. A scale too low or above 1 becomes the nearest allowed
+  one, anything that is no scale (or too low without the host's upscaler) 2/3;
+  the log says which. Run with `--console series-x` and point
+  `VICTORY_FIDELITYFX_DIR` at the FidelityFX SDK's `Kits/FidelityFX/signedbin` folder.
   The Series X patches, extra device feature answers and compiler-crash
   guard take effect only after a host upscaler loads from that folder.
   `VICTORY_FIDELITYFX_FRAMEGEN=1` adds AMD frame generation with the built-in

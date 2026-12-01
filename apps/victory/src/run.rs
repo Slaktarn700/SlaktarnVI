@@ -176,6 +176,11 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // `VICTORY_REHYDRATE_PREP`: the builder's unpack calls make their geometry ready first.
+    let wrapped = image.wrap_imports(victory_hle::rehydrate_prep::DLL, &victory_hle::rehydrate_prep::wrap)?;
+    if wrapped > 0 {
+        println!("wrapped        {wrapped} imports of {}", victory_hle::rehydrate_prep::DLL);
+    }
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
@@ -206,6 +211,14 @@ pub fn run(
             println!("renderer port 2: {copies} of {} table copies of the title patched", done.len());
         }
     }
+    // The title's cache-flush lists in the call of the lists around them
+    // (VICTORY_TITLE_SUBMIT_MERGE=1).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::submit_merge::apply_asked(image.base(), size) };
+    }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
@@ -235,7 +248,7 @@ pub fn run(
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        unsafe { victory_loader::resolution::apply_asked(image.base(), size, victory_hle::modules::fidelityfx::serving()) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
@@ -277,6 +290,7 @@ fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) 
         crate::title_patch::apply(image)?;
     }
     victory_loader::dump_stacks_on_schedule();
+    victory_hle::watch_stalls(victory_loader::dump_stacks);
     victory_loader::profile_on_schedule(victory_hle::frame_phase);
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);

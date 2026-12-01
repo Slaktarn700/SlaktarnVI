@@ -14,10 +14,11 @@
 //! the title's executable sections. Another build of the title, where it does
 //! not, is left alone. With both set, both are found before either is
 //! written, and the scale goes first, since the picker alone renders at full
-//! size.
+//! size. What `victory_loader::resolution` wrote already (it compares whole
+//! places of the one known build, earlier) is left out here.
 
 use anyhow::{Result, bail};
-use victory_loader::{CodeWrite, LoadedImage};
+use victory_loader::{CodeWrite, LoadedImage, resolution};
 
 /// Locates the picker by its conditional selection between the title's
 /// upscaler and FidelityFX. The call and global addresses may vary.
@@ -43,14 +44,15 @@ const SCALE_SPAN: usize = 0x68;
 /// a write that went in but whose page protection or instruction cache could
 /// not be settled, or only the scale taking of the two.
 pub(crate) fn apply(image: &LoadedImage) -> Result<()> {
-    let kind = requested(
-        "VICTORY_UPSCALER",
-        "<kind> (decimal, 7 for FidelityFX)",
-        |s| s.parse::<u32>().ok(),
-    );
-    let scale = requested("VICTORY_FFX_SCALE", "<scale in (0, 1]>", |s| {
-        s.parse::<f32>().ok().filter(|s| *s > 0.0 && *s <= 1.0)
-    });
+    // A kind the loader refused stays refused (`Some(None)`).
+    let kind = (!resolution::picker_written() && std::env::var_os("VICTORY_UPSCALER").is_some())
+        .then(resolution::asked_upscaler);
+    // Always a scale if one is asked for (`resolution::ffx_scale`). This runs
+    // only with the host's upscaler serving.
+    let scale = (!resolution::ffx_scale_written())
+        .then(|| resolution::asked_ffx_scale(resolution::asked_output(), true))
+        .flatten()
+        .map(Some);
     // Everything asked for is found before anything is written.
     let picker = kind.map(|kind| kind.and_then(|kind| picker_patch(image, kind)));
     let scale = scale.map(|scale| scale.and_then(|scale| scale_patch(image, scale)));
@@ -64,6 +66,7 @@ pub(crate) fn apply(image: &LoadedImage) -> Result<()> {
         (None, Some(picker)) => {
             if let Some(picker) = picker
                 && picker.write(image)?
+                && !resolution::ffx_scale_written()
             {
                 eprintln!(
                     "VIctory: without VICTORY_FFX_SCALE, Series X renders FidelityFX at full output size"
@@ -84,16 +87,6 @@ pub(crate) fn apply(image: &LoadedImage) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Switch `name`: `None` if unset, `Some(None)` (said why) if malformed.
-fn requested<T>(name: &str, form: &str, parse: impl Fn(&str) -> Option<T>) -> Option<Option<T>> {
-    let spec = std::env::var(name).ok()?;
-    let value = parse(spec.trim());
-    if value.is_none() {
-        eprintln!("VIctory: {name}={spec}: expected {form}");
-    }
-    Some(value)
 }
 
 /// Code to write at title+`rva`, found and checked.

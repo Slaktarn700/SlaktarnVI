@@ -103,6 +103,9 @@ pub(super) trait Work: Send {
     fn raises(&self) -> bool {
         true
     }
+    /// What it is, for `crate::stall`: no lock, no allocation.
+    #[cfg(feature = "diagnostics")]
+    fn seen(&self) -> crate::stall::Seen;
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
@@ -179,6 +182,32 @@ impl<W: Work> Lane<W> {
 
     fn lock(&self) -> MutexGuard<'_, State<W>> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// For `crate::stall`: what stands first, by queue; `None` if the lock
+    /// is held (it is never waited for).
+    #[cfg(feature = "diagnostics")]
+    fn heads(&self) -> Option<crate::stall::Heads> {
+        let state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let mut seen = crate::stall::Heads {
+            items: state.items.len(),
+            presents: state.presents,
+            runs: state.runs,
+            running: state.running,
+            ..Default::default()
+        };
+        let mut n = 0;
+        for e in &state.items {
+            if n < seen.heads.len() && !seen.heads[..n].iter().flatten().any(|h| h.1 == e.queue) {
+                seen.heads[n] = Some((e.number, e.queue, e.what.seen()));
+                n += 1;
+            }
+        }
+        Some(seen)
     }
 
     fn put(state: &mut State<W>, queue: usize, what: W, mark: u64) {
@@ -511,13 +540,13 @@ impl Work for Job {
     }
 
     fn mark_now() -> u64 {
-        if crate::port_journal::on() { crate::descriptor::round_after_now() } else { 0 }
+        if crate::port_journal::on() { crate::descriptor::round_after_now(crate::blocked::Asked::Submit) } else { 0 }
     }
 
     fn mark_later() -> u64 {
         // (Asked for now: the round runs while the lane does what is before
         // the part behind the wait.)
-        if crate::port_journal::on() { crate::descriptor::round_after_now() } else { 0 }
+        if crate::port_journal::on() { crate::descriptor::round_after_now(crate::blocked::Asked::WaitGone) } else { 0 }
     }
 
     fn raises(&self) -> bool {
@@ -541,6 +570,40 @@ impl Work for Job {
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn seen(&self) -> crate::stall::Seen {
+        let mut lists = (0, 0);
+        let mut waits = None;
+        let what = match self {
+            &Job::Wait(fence, value) => {
+                // (In the line its queue keeps the fence, as for `met`.)
+                waits = Some((fence, Some(crate::fence::completed(fence as This)), value));
+                "a wait for a fence"
+            }
+            Job::Value(wait) => {
+                let (at, bytes) = wait.place();
+                let mut raw = [0u8; 8];
+                let read = crate::host::read_into(at as *const u8, &mut raw[..bytes]);
+                waits = Some((at, read.then_some(u64::from_le_bytes(raw)), wait.wanted()));
+                "a wait for memory"
+            }
+            Job::Run(_, _, order) | Job::Joined(_, _, order, ..) => {
+                lists = (order.len(), order.len());
+                "a submission"
+            }
+            Job::Lists(_, recordings) => {
+                lists = (recordings.len(), recordings.iter().filter(|r| r.done()).count());
+                "a submission being translated"
+            }
+            &Job::Signal(fence, value) => {
+                waits = Some((fence, Some(crate::fence::completed(fence as This)), value));
+                "a signal"
+            }
+            Job::Present(..) => "a present",
+        };
+        crate::stall::Seen { what, waits, lists }
     }
 
     fn shows(&self) -> bool {
@@ -612,6 +675,14 @@ impl Work for Job {
 
     fn go(self, forced: bool) {
         let began = Instant::now();
+        #[cfg(feature = "diagnostics")]
+        crate::stall::step(match self {
+            Job::Run(..) => 1,
+            Job::Joined(..) => 2,
+            Job::Present(..) => 3,
+            Job::Signal(..) => 4,
+            _ => 5,
+        });
         let _doing = crate::timeline::span(match self {
             Job::Run(..) => "the line: a submission",
             Job::Joined(..) => "the line: submissions joined",
@@ -673,9 +744,14 @@ impl Work for Job {
                     });
                     super::show_planes(&texture.texture, state, over, shown);
                 }
+                // (One without a texture ends a frame as well.)
+                #[cfg(feature = "diagnostics")]
+                crate::host::sweeps::shown();
                 QUEUED.fetch_sub(1, Relaxed);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        crate::stall::step(0);
         // (The mark was this submission's alone.)
         crate::port_journal::set_mark(0);
         STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -801,6 +877,12 @@ fn started() -> bool {
 /// (`crate::host::retire` waits for them too).
 pub(super) fn queued() -> u64 {
     QUEUED.load(Relaxed)
+}
+
+/// For `crate::stall`.
+#[cfg(feature = "diagnostics")]
+pub(super) fn heads() -> Option<crate::stall::Heads> {
+    LANE.heads()
 }
 
 /// Something a queue may stand at moved.
@@ -958,6 +1040,20 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    /// A present done by the line ends the frame that the pickers' counts are
+    /// of, one without a texture of ours too.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_present_of_the_line_ends_the_pickers_frame() {
+        const HEAP: usize = 0x5e_e0;
+        let _one = crate::host::sweeps::one_in_test();
+        crate::host::sweeps::submitted_in_test(HEAP);
+        assert_eq!(crate::host::sweeps::seen_in_test(HEAP).map(|s| s.0), Some(1));
+        QUEUED.fetch_add(1, Relaxed);
+        Job::Present(None, None, super::super::Shown { frame: 0, resource: 0 }).go(false);
+        assert_eq!(crate::host::sweeps::seen_in_test(HEAP), None, "the present did not end the frame");
+    }
+
     type Log = Arc<Mutex<Vec<String>>>;
 
     /// A job of a test: what it stands at, and what it does.
@@ -983,6 +1079,14 @@ mod tests {
         }
         fn met(ask: &(usize, u64)) -> bool {
             crate::fence::completed(ask.0 as This) >= ask.1
+        }
+        #[cfg(feature = "diagnostics")]
+        fn seen(&self) -> crate::stall::Seen {
+            let waits = match self {
+                &T::Wait(fence, value) => Some((fence, Some(crate::fence::completed(fence as This)), value)),
+                _ => None,
+            };
+            crate::stall::Seen { what: if waits.is_some() { "a wait" } else { "other" }, waits, lists: (0, 0) }
         }
         fn shows(&self) -> bool {
             matches!(self, T::Present(..))
@@ -1192,6 +1296,38 @@ mod tests {
         assert_eq!(FORCED_HERE.get(), 1);
         let state = lane.lock();
         assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
+    }
+
+    /// For the stall watch: the first of each queue with the fence it stands
+    /// at, and an answer at once while another thread has the lock.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn what_stands_first_is_seen_without_waiting() {
+        let lane: &'static Lane<T> = Box::leak(Box::new(Lane::new()));
+        let log: Log = Default::default();
+        let f = fence();
+        assert!(lane.heads().is_some_and(|h| h.items == 0 && h.heads[0].is_none()));
+        lane.push(2, [T::Wait(f, 4), T::Run("held", log.clone())]);
+        lane.push(1, [T::Run("draw", log.clone())]);
+        let h = lane.heads().unwrap();
+        assert_eq!((h.items, h.runs, h.running), (3, 2, None));
+        let (_, queue, seen) = h.heads[0].unwrap();
+        assert_eq!((queue, seen.waits), (2, Some((f, Some(0), 4))));
+        assert!(h.heads[1].is_some_and(|h| h.1 == 1 && h.2.waits.is_none()) && h.heads[2].is_none());
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (done, is_done) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _lock = lane.lock();
+            held.send(()).unwrap();
+            is_done.recv().ok();
+        });
+        is_held.recv().unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tell.send(lane.heads().is_none()));
+        let answer = told.recv_timeout(Duration::from_secs(10));
+        done.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(answer, Ok(true));
     }
 
     /// With the thread: a fence behind a submission is not reached before the

@@ -187,6 +187,10 @@ fn build() -> [u8; 32] {
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
+    if let Some(knee) = victory_shader::emit::particle_knee() {
+        hash.update(b"VICTORY_PARTICLE_KNEE");
+        hash.update(&knee.to_bits().to_le_bytes());
+    }
     let host = victory_shader::emit::host_settings();
     for value in host {
         hash.update(&value.to_le_bytes());

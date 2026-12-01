@@ -48,7 +48,9 @@ pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
+mod blocked;
+#[cfg(windows)]
 mod framegen;
 #[cfg(windows)]
 mod host;
@@ -105,6 +107,8 @@ mod memory;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+mod slotcopy;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 mod switch;
@@ -112,6 +116,10 @@ mod switch;
 mod ab;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod spread;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod stall;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use stall::watch_stalls;
 
 /// The number of `switch` among those a `VICTORY_AB` run changes, if it is
 /// one (for switches outside this crate: read once, then [`ab_on`]).
@@ -138,9 +146,59 @@ mod upload;
 mod watch;
 #[cfg(windows)]
 mod texback;
+// (One file for the test programs of both crates.)
+#[cfg(all(test, windows))]
+#[path = "../../victory-shader/src/test_display.rs"]
+mod test_display;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use memory::prepare_inputs;
+#[cfg(windows)]
+pub use host::panel_keys;
+
+/// Gives the key guide its text: a box in the lower right corner of what is
+/// shown, over the title's picture. F1 shows and hides it while one of our
+/// windows has the focus; it starts hidden. With `VICTORY_KEY_GUIDE=1` it is
+/// shown for the first 15 s of rows, and `title` alone for 4 s after each
+/// change of it; `always` shows it until F1 hides it. [`key_guide_notice`]
+/// shows `title` alone whatever it says, but for `0`.
+///
+/// `title` names the layout ("Keyboard and mouse, on foot"). A row is the
+/// pad's button ("RB"), the key ("Q") and what it does; the first 24 are
+/// shown, with a "..." line if there are more. Letters are shown as capitals,
+/// and texts too long for their column (12, 18 and 36 letters) are cut. No
+/// rows: nothing is shown.
+///
+/// Any thread may call it at any time, as often as it likes: the same text
+/// again is compared and no more, other text is copied and shown within a
+/// tenth of a second. It never waits for the card or for a frame. Before the
+/// first call with rows nothing of the guide runs. The key is only looked at
+/// here; `victory-hle` keeps it from the title. (Does nothing on other systems than Windows.)
+pub fn key_guide(title: &str, rows: &[(String, String, String)]) {
+    #[cfg(windows)]
+    host::guide::key_guide(title, rows);
+    #[cfg(not(windows))]
+    let _ = (title, rows);
+}
+
+/// Shows the key guide's title alone for 4 s, for a change nobody may miss (the
+/// keys do something else now), unless the whole guide is shown or
+/// `VICTORY_KEY_GUIDE` is `0`. Any thread, as [`key_guide`].
+pub fn key_guide_notice() {
+    #[cfg(windows)]
+    host::guide::notice();
+}
+
+/// The whole guide is shown for a menu of the caller's, or no longer. From the
+/// first call on F1 is the caller's alone. Any thread, as [`key_guide`].
+pub fn key_guide_menu(open: bool) {
+    #[cfg(windows)]
+    host::guide::menu(open);
+    #[cfg(not(windows))]
+    let _ = open;
+}
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
@@ -163,7 +221,7 @@ pub fn frames_begun() -> u64 {
 pub use inplace::{title_memory_freeing, title_memory_quiesce, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use watch::{
-    view_watch, kernel_writing, title_memory_allocated, title_memory_freed, title_memory_unguarded, title_placeholder_released, title_placeholder_reserved, title_memory_reading, title_memory_remapped,
+    view_watch, kernel_writing, title_memory_allocated, title_memory_freed, title_memory_gpu_only, title_memory_unguarded, title_placeholder_released, title_placeholder_reserved, title_memory_reading, title_memory_remapped,
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
 };

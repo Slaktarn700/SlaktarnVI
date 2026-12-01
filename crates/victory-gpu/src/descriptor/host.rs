@@ -44,6 +44,11 @@ impl Slots {
         }
     }
 
+    fn has(&self, slot: u32) -> bool {
+        let bits = self.0.get(slot as usize / 64);
+        bits.is_some_and(|bits| bits.load(std::sync::atomic::Ordering::Acquire) & 1 << (slot % 64) != 0)
+    }
+
     /// Whether it was there.
     fn remove(&self, slot: u32) -> bool {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
@@ -137,10 +142,55 @@ impl Made {
     }
 }
 
+/// What a slot views: the host resource, and if a buffer view of title memory
+/// was made there, the copy it was made on ([`HostHeap::slot_copy`]). A weak
+/// hold: the copy goes when it would without (a window stays while a slot
+/// holds its buffer).
+#[derive(Default)]
+struct Held {
+    resource: Option<ID3D12Resource>,
+    copy: OnCopy,
+}
+
+/// The copy a buffer view was made on.
+type OnCopy = Option<std::sync::Weak<crate::shadow::Shadow>>;
+
+/// A host copy and the title range (address, bytes) a view reads there.
+pub(crate) type CopyRange = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
+
+/// What a slot's buffer view shows ([`HostHeap::slot_shows`]).
+pub(crate) enum Shows {
+    /// This copy, which can be brought up to date (or is title memory itself).
+    Copy(CopyRange),
+    /// A copy nothing can be brought up to date in any more: its buffer was
+    /// released, its memory is something else, or it was let go.
+    Dead,
+    /// No copy of title memory that is known.
+    Other,
+}
+
+/// A slot found on a dead copy ([`HostHeap::slot_copy_now`]).
+#[derive(Clone, Copy)]
+struct Dying {
+    /// The record the slot is made from, and the copy found for it.
+    key: u64,
+    found: u64,
+    /// The newest submission then, and the frame.
+    sent: u64,
+    frame: u64,
+}
+
+/// Frames a slot on a dead copy waits before it is made again.
+const DYING_FRAMES: u64 = 4;
+
+/// Slots made again off a dead copy, since the start.
+pub(crate) static DEAD_REMADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) struct HostHeap {
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
-    pub(crate) heap: ID3D12DescriptorHeap,
+    /// (To bind it: [`HostHeap::bound_by`].)
+    heap: ID3D12DescriptorHeap,
     cpu: usize,
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
@@ -163,6 +213,13 @@ pub(crate) struct HostHeap {
     /// The same for a slot whose descriptor is made and stays (else 0): what
     /// [`HostHeap::mirror`] asks first, without the lock. Changed under it.
     quick: Vec<std::sync::atomic::AtomicU64>,
+    /// With `VICTORY_VIEW_FILLER` only (not set: none ever is): the slots that
+    /// were written with another view than they show and went on showing the
+    /// old one ([`Kin::kept`]). Written with the shown view again, what is
+    /// known of the slot (its span, its place in the queue) is still of the
+    /// other: it is noted and made anew. Without the switch the view's garbage
+    /// makes it another record, mostly. Changed under the lock of `made`.
+    behind: Slots,
     /// The records of the title's heap as the pass over records copied in
     /// as bytes last saw them ([`Copied::changes`]). Made on first
     /// use.
@@ -182,7 +239,9 @@ pub(crate) struct HostHeap {
     /// A lock for each slot: one for the heap was what the recording threads
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
-    kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    kept: Box<[Mutex<Held>]>,
+    /// Slots found on a dead copy that wait to be made again.
+    dying: Mutex<std::collections::HashMap<u32, Dying>>,
     /// Opt-in only. The matching null SRV dimension for a dynamic slot, or
     /// RAW_UAV for a root UAV. Zero leaves the defensive slot hold in place.
     release_views: Vec<std::sync::atomic::AtomicU8>,
@@ -583,6 +642,11 @@ static SHORT: Mutex<(std::collections::BTreeSet<u64>, std::collections::BTreeMap
 /// which its slots wait for the next notice of its memory.
 const SHORT_IN_A_ROW: u32 = 8;
 
+/// Slots (heap and index) whose texture's upload ahead of the lists was left
+/// out ([`HostHeap::texture_slot_show_ahead`]): the next texture pass makes
+/// them due again ([`HostHeap::texture_slots_left_out`]).
+static LEFT_OUT: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+
 /// The placed texture at `start` was filled with less than was mapped.
 pub(crate) fn read_short(start: u64) {
     let mut short = SHORT.lock().unwrap_or_else(|e| e.into_inner());
@@ -642,6 +706,11 @@ pub(crate) enum Rule {
     /// address range of an older texture's larger levels says nothing.
     #[default]
     Start,
+    /// [`Rule::Start`], but only where the two overlap, and a view at address
+    /// 0 (no memory placed yet) has no span. Textures smaller than [`HEAD`]
+    /// are packed several to a block: two of 0x300 bytes 0xd00 apart made
+    /// each other null at every write, for good. `VICTORY_STALE_TEXTURES=apart`.
+    Apart,
     /// Whenever their spans at full size overlap (the rule until run
     /// 188, where it made null the slots of textures packed as above:
     /// each view written took its neighbours out of the queue and off the
@@ -695,17 +764,27 @@ impl Spans {
             return Vec::new();
         }
         self.forget(index);
-        if end <= start {
+        let rule = self.rule;
+        // (Every view at address 0 would make every other one stale.)
+        if end <= start || (start == 0 && rule == Rule::Apart) {
             return Vec::new();
         }
-        let rule = self.rule;
         // The spans the view cannot be there with.
         let clashing: Vec<u64> = match rule {
-            Rule::Start => self
-                .by_start
-                .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
-                .map(|(at, _)| *at)
-                .collect(),
+            Rule::Start | Rule::Apart => {
+                let near = start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD);
+                self.by_start
+                    .range(near)
+                    .filter(|&(&at, span)| {
+                        let beside = at >= end || start >= span.0;
+                        if beside && newer {
+                            stale_apart(0, span.1.len() as u64);
+                        }
+                        !(beside && rule == Rule::Apart)
+                    })
+                    .map(|(at, _)| *at)
+                    .collect()
+            }
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
         };
         let mut stale = Vec::new();
@@ -885,18 +964,56 @@ static SPANNED: [std::sync::atomic::AtomicU64; 2] = [
 pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+/// Since the start: slots a view written beside theirs, in the same block but
+/// not over it, makes stale, and placed texture views written at address 0
+/// ([`Rule::Apart`] leaves both alone, and counts the slots at each write).
+pub(crate) static STALE_APART: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn stale_apart(which: usize, n: u64) {
+    STALE_APART[which].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    APART_IN_TEST.with_borrow_mut(|counted| counted[which] += n);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`STALE_APART`] of this thread alone, and its rule, for tests.
+    static APART_IN_TEST: std::cell::RefCell<[u64; 2]> = const { std::cell::RefCell::new([0; 2]) };
+    static RULE_IN_TEST: std::cell::Cell<Option<Rule>> = const { std::cell::Cell::new(None) };
+}
+
 /// When a view the title writes makes older views of other memory stale
 /// ([`Rule`]): where it starts in the block of their smallest levels, by
-/// default; `VICTORY_STALE_TEXTURES=0`: never, as before;
+/// default; `VICTORY_STALE_TEXTURES=apart`: there, and over them;
+/// `VICTORY_STALE_TEXTURES=0`: never, as before;
 /// `VICTORY_STALE_TEXTURES=overlap`: wherever their spans overlap, the rule
 /// until run 188.
 fn stale_rule() -> Rule {
+    #[cfg(test)]
+    if let Some(rule) = RULE_IN_TEST.get() {
+        return rule;
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_STALE_TEXTURES") {
+        return picked_rule(on);
+    }
     static RULE: std::sync::OnceLock<Rule> = std::sync::OnceLock::new();
-    *RULE.get_or_init(|| match std::env::var("VICTORY_STALE_TEXTURES").as_deref() {
-        Ok("0") => Rule::Never,
-        Ok("overlap") => Rule::Overlap,
+    *RULE.get_or_init(|| rule_of(std::env::var("VICTORY_STALE_TEXTURES").ok().as_deref()))
+}
+
+fn rule_of(value: Option<&str>) -> Rule {
+    match value {
+        Some("0") => Rule::Never,
+        Some("overlap") => Rule::Overlap,
+        Some("apart") => Rule::Apart,
         _ => Rule::Start,
-    })
+    }
+}
+
+/// The rule in a run that changes between the two (`VICTORY_AB`).
+#[cfg(any(test, feature = "diagnostics"))]
+fn picked_rule(on: bool) -> Rule {
+    if on { Rule::Apart } else { Rule::Start }
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`, or is
@@ -1003,12 +1120,31 @@ struct Waiting {
     /// unchanged, and the frame of the upload. A fingerprint of 0: none.
     checked: (u64, u64, u64, u8, u64),
     /// When the slot first waited for this (`crate::host::now_ms`), for
-    /// `crate::texlate`: kept over writes until it is brought up to date;
-    /// and whether it waited for its memory meanwhile.
+    /// `crate::texlate`: kept over writes until it is brought up to date (0
+    /// from then on: it waits for nothing); and whether it waited for its
+    /// memory meanwhile.
     since: u64,
     waited: bool,
     /// When a look last found its memory away (or no more of it): 0 none.
     away: u64,
+    /// For [`TextureQueue::census`] alone: the frame the slot became due in,
+    /// and whether a notice of its memory did that (no look since).
+    became: u64,
+    told: bool,
+}
+
+impl Waiting {
+    /// Whether it was uploaded whole, for the counts. (Also with no
+    /// fingerprint: one the audit has uploaded again is on the card.)
+    fn whole(&self) -> bool {
+        self.checked.1 != 0
+    }
+
+    /// Whether it has waited for its memory. (A slot uploaded whole has not:
+    /// its looks are those at an uploaded texture.)
+    fn has_waited(&self) -> bool {
+        self.waited || !self.whole() && (self.looks > 0 || self.mapped > 0)
+    }
 }
 
 /// The queue of title slots whose texture view waits to be brought up to
@@ -1113,21 +1249,30 @@ impl TextureQueue {
         self.writes += 1;
         let write = self.writes;
         let (since, waited, away) = self.kept(index);
-        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away });
+        // (Due before and not served: still so, however often it is written.)
+        let overdue = self.slots.get(&index).map(|w| w.became).filter(|&became| became < frame);
+        let became = overdue.unwrap_or(due.max(frame));
+        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away, became, told: false });
     }
 
-    /// What a slot written again keeps of its wait.
+    /// Now, never 0.
+    fn now() -> u64 {
+        crate::host::now_ms().max(1)
+    }
+
+    /// What a slot written again keeps of its wait; one that waited for
+    /// nothing begins to now.
     fn kept(&self, index: u32) -> (u64, bool, u64) {
-        self.slots.get(&index).map_or_else(
-            || (crate::host::now_ms(), false, 0),
-            |w| (w.since, w.waited || w.looks > 0 || w.mapped > 0, w.away),
-        )
+        match self.slots.get(&index) {
+            Some(w) if w.since != 0 => (w.since, w.has_waited(), w.away),
+            _ => (Self::now(), false, 0),
+        }
     }
 
     /// When slot `index` began to wait, whether it waited for its memory, and
     /// when a look last found that away.
     fn since(&self, index: u32) -> Option<(u64, bool, u64)> {
-        self.slots.get(&index).map(|w| (w.since, w.waited || w.looks > 0 || w.mapped > 0, w.away))
+        self.slots.get(&index).map(|w| (w.since, w.has_waited(), w.away))
     }
 
     fn remove(&mut self, index: u32) {
@@ -1197,7 +1342,8 @@ impl TextureQueue {
         if let Some(w) = self.same(index, write) {
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
-            w.away = crate::host::now_ms();
+            w.away = Self::now();
+            (w.became, w.told) = (w.due, false);
         }
     }
 
@@ -1214,6 +1360,7 @@ impl TextureQueue {
     fn hold(&mut self, index: u32, write: u64, due: u64) {
         if let Some(w) = self.same(index, write) {
             w.due = w.due.max(due);
+            w.became = w.due;
             self.held.insert(index, write);
         }
     }
@@ -1226,6 +1373,7 @@ impl TextureQueue {
         for (index, write) in held {
             if let Some(w) = self.same(index, write) {
                 w.due = w.due.min(frame);
+                w.became = w.due;
                 back += 1;
             }
         }
@@ -1237,6 +1385,7 @@ impl TextureQueue {
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+            (w.became, w.told) = (due, false);
         }
     }
 
@@ -1260,6 +1409,9 @@ impl TextureQueue {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 1, 0);
             w.checked = (at.0, at.1, print, looks, uploaded);
+            // (Up to date: what it waited for is over.)
+            (w.since, w.waited, w.away) = (0, false, 0);
+            (w.became, w.told) = (due, false);
             if live {
                 self.live.insert(index);
             } else {
@@ -1274,6 +1426,16 @@ impl TextureQueue {
         let (at, len, print, looks, uploaded) =
             self.slots.get(&index).map(|w| w.checked).filter(|c| c.2 != 0)?;
         Some((at, len, print, looks, uploaded, self.live.contains(&index)))
+    }
+
+    /// The slots uploaded whole in frame `from` or since, whenever they are
+    /// due, each with its write number.
+    fn uploaded_since(&self, from: u64) -> Vec<(u32, u64)> {
+        self.slots
+            .iter()
+            .filter(|(_, w)| w.checked.2 != 0 && w.checked.4 >= from)
+            .map(|(&index, w)| (index, w.write))
+            .collect()
     }
 
     /// Every slot uploaded whole and looked at again ([`TextureQueue::checked`]),
@@ -1298,9 +1460,10 @@ impl TextureQueue {
     fn changed(&mut self, index: u32, frame: u64, due: u64) {
         self.writes += 1;
         let write = self.writes;
+        let became = self.slots.get(&index).map_or(due, |w| w.became.min(due));
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
         let (since, waited, away) = self.kept(index);
-        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away });
+        self.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0), since, waited, away, became, told: true });
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -1311,18 +1474,27 @@ impl TextureQueue {
 
     /// For the frame line: slots in the queue; of them due at `frame`;
     /// waiting for their memory (looked at, never uploaded); uploaded in
-    /// part; and the frames the oldest due one has waited since its write.
-    fn census(&self, frame: u64) -> [u64; 5] {
-        let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
+    /// part; and the frames since the oldest due one became due. Then the
+    /// due ones by kind: a notice said their memory was mapped, unmapped or
+    /// written and no look was made since; never uploaded; a look at one
+    /// uploaded, in part or whole.
+    fn census(&self, frame: u64) -> [u64; 8] {
+        let mut c = [self.slots.len() as u64, 0, 0, 0, 0, 0, 0, 0];
         for w in self.slots.values() {
+            let uploaded = w.mapped > 0 || w.whole();
             if w.mapped > 0 {
                 c[3] += 1;
-            } else if w.looks > 0 {
+            } else if w.looks > 0 && !uploaded {
                 c[2] += 1;
             }
             if w.due <= frame {
                 c[1] += 1;
-                c[4] = c[4].max(frame.saturating_sub(w.written));
+                c[4] = c[4].max(frame.saturating_sub(w.became));
+                c[match (w.told, uploaded) {
+                    (true, _) => 5,
+                    (_, false) => 6,
+                    (_, true) => 7,
+                }] += 1;
             }
         }
         c
@@ -1841,10 +2013,12 @@ impl HostHeap {
                 .collect(),
             made: Made::new(count as usize),
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            behind: Slots::new(count as usize),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
+            dying: Mutex::default(),
             away: Mutex::default(),
-            kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept: (0..count + extra).map(|_| Mutex::default()).collect(),
             release_views: (0..if reclaim_dynamic() { extra } else { 0 }).map(|_| 0.into()).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
@@ -2079,12 +2253,17 @@ impl HostHeap {
     /// with its write number, in the order to serve them
     /// ([`TextureQueue::due`]), and the queue's counts
     /// ([`TextureQueue::census`]).
-    pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
+    pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 8]) {
         let (due, census) = {
             let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             (if max == 0 { Due::default() } else { textures.all_due(frame) }, textures.census(frame))
         };
         (TextureQueue::in_order(due, max), census)
+    }
+
+    /// See [`TextureQueue::uploaded_since`].
+    pub(crate) fn texture_slots_uploaded_since(&self, from: u64) -> Vec<(u32, u64)> {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).uploaded_since(from)
     }
 
     /// A number that changes when a slot is written or made due anew, and
@@ -2215,6 +2394,25 @@ impl HostHeap {
         slots.len()
     }
 
+    /// Makes the slots whose upload ahead of the lists was left out due from
+    /// the next frame on ([`HostHeap::texture_slot_show_ahead`]). Returns how
+    /// many.
+    pub(crate) fn texture_slots_left_out(&self, frame: u64) -> usize {
+        let own = std::ptr::from_ref(self) as usize;
+        let mut slots = Vec::new();
+        LEFT_OUT.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(heap, index)| {
+            if heap == own {
+                slots.push(index);
+            }
+            heap != own
+        });
+        if !slots.is_empty() {
+            let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            slots.iter().for_each(|&slot| textures.changed(slot, frame, frame + 1));
+        }
+        slots.len()
+    }
+
     /// Makes the slots of the textures filled with less than was mapped
     /// ([`read_short`]) due from the next frame on. Returns how many.
     pub(crate) fn texture_slots_short(&self, frame: u64) -> usize {
@@ -2310,7 +2508,7 @@ impl HostHeap {
             return false;
         }
         let _made = self.made.lock(index);
-        self.made.get(index) == Some(key) && self.kept_in(index).is_some()
+        self.made.get(index) == Some(key) && !self.is_behind(index) && self.kept_in(index).is_some()
     }
 
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
@@ -2467,7 +2665,7 @@ impl HostHeap {
         let Some(shown) = self.made.get(index) else {
             return false;
         };
-        if key == 0 || shown == 0 || shown == key {
+        if key == 0 || shown == 0 || (shown == key && !self.is_behind(index)) {
             return false;
         }
         let view = |key: u64| view_at(key as u32, (key >> 32) as u32);
@@ -2505,7 +2703,7 @@ impl HostHeap {
             let Some(shown) = self.made.get(index) else {
                 return false;
             };
-            if shown == key {
+            if shown == key && !self.is_behind(index) {
                 return false;
             }
             // (As `mirror`.)
@@ -2525,6 +2723,8 @@ impl HostHeap {
                 self.clear_twin(index);
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
                 self.keep(index, kept.map(Cow::Owned));
+            } else {
+                self.falls_behind(index, shown, &view);
             }
             stale
         };
@@ -2533,7 +2733,8 @@ impl HostHeap {
     }
 
     /// [`HostHeap::texture_slot_show_after`] of a texture whose upload `job`
-    /// makes: shown when that has run.
+    /// makes: shown when that has run. If it is left out, a list is to bring
+    /// it: the slot is looked at again, as one written now.
     pub(crate) fn texture_slot_show_ahead(&self, job: &crate::texture::ahead::Job, index: u32, handle: u64) {
         if !self.show_later(index, handle) {
             return;
@@ -2541,7 +2742,11 @@ impl HostHeap {
         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
         let late = Some(crate::frame::current());
         let asked = crate::host::now_ms();
-        job.then(move || {
+        job.then(move |landed| {
+            if !landed {
+                LEFT_OUT.lock().unwrap_or_else(|e| e.into_inner()).push((heap, index));
+                return;
+            }
             let flip = Flip { after: 0, heap, index, handle, key, late, asked };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
@@ -2605,7 +2810,7 @@ impl HostHeap {
             let Some(shown) = self.made.get(f.index) else {
                 continue;
             };
-            if shown == f.key {
+            if shown == f.key && !self.is_behind(f.index) {
                 continue;
             }
             // Written again since, or made null: that write is in the queue.
@@ -2636,6 +2841,7 @@ impl HostHeap {
                 let was = shown;
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
+                self.behind.remove(f.index);
                 self.keep(f.index, kept.map(Cow::Owned));
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
@@ -2857,8 +3063,12 @@ impl HostHeap {
                 // view's description, after format, dimension, mapping
                 // and a pad.)
                 let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                if at == 0 && !seen {
+                    stale_apart(1, 1);
+                }
                 let held = crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc));
-                Some((resource, at, desc[4], held.map_or(u64::MAX, |held| at.saturating_add(held))))
+                (at != 0 || stale_rule() != Rule::Apart)
+                    .then(|| (resource, at, desc[4], held.map_or(u64::MAX, |held| at.saturating_add(held))))
             }
             _ => None,
         };
@@ -2964,6 +3174,27 @@ impl HostHeap {
         }
     }
 
+    /// As [`Self::release`] of each of `ranges`, not confirmed, with the
+    /// allocator's lock taken once for many of them.
+    pub(crate) fn release_many(&self, ranges: &[(u32, u32)]) {
+        for some in ranges.chunks(256) {
+            let mut given = 0;
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            for &(first, n) in some {
+                let Some(at) = first.checked_sub(self.count) else {
+                    continue;
+                };
+                let end = at.saturating_add(n).min(self.dynamic) as usize;
+                if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                    given += slots.iter().filter(|taken| **taken).count() as u32;
+                    slots.fill(false);
+                }
+            }
+            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     fn note_release_view(&self, index: u32, dimension: u8) {
         if let Some(slot) = self.release_views.get(index.wrapping_sub(self.count) as usize) {
             slot.store(dimension, std::sync::atomic::Ordering::Relaxed);
@@ -2972,7 +3203,8 @@ impl HostHeap {
 
     /// Only explicitly dimensioned texture SRVs have a known matching null
     /// here. CBVs, including scratch, and other views keep their slot hold.
-    fn keep_srv(&self, index: u32, resource: Kept, view: &View) {
+    /// `on`: the copy a buffer view was made on ([`crate::slotcopy`]).
+    fn keep_srv(&self, index: u32, resource: Kept, view: &View, on: OnCopy) {
         let dimension = match view {
             View::Placed(false, desc, srv) if desc[0] != 1 => srv[1],
             View::Shader(_, Some(srv)) => srv[1],
@@ -2984,7 +3216,7 @@ impl HostHeap {
             // SAFETY: a descriptor query on the retained resource.
             unsafe { r.GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER }
         });
-        self.keep(index, resource.map(Cow::Owned));
+        self.keep_on(index, resource.map(Cow::Owned), on);
         if texture {
             self.note_release_view(index, dimension as u8);
         }
@@ -2993,14 +3225,16 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+        let kept = make_shown(view, self.at(index), self.twin(index));
         if kept.is_none() {
             null_for(view, self.at(index));
         }
         self.table_word(index, if kept.is_some() { slot_word(view) } else { 0 });
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
-        self.keep_srv(index, kept.flatten(), view);
+        let (kept, copy) = kept.unwrap_or_default();
+        let on = copy.as_ref().filter(|_| crate::slotcopy::on()).map(std::sync::Arc::downgrade);
+        self.keep_srv(index, kept, view, on);
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
@@ -3031,7 +3265,8 @@ impl HostHeap {
                     return None;
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let (kept, copy) = make_shown(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let on = copy.as_ref().filter(|_| crate::slotcopy::on()).map(std::sync::Arc::downgrade);
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
@@ -3039,7 +3274,7 @@ impl HostHeap {
                     tabled: None,
                 };
                 let word = slot_word(&view);
-                views.made.insert(words, ListView { view, at, twin, kept, listed, word });
+                views.made.insert(words, ListView { view, at, twin, kept, on, listed, word });
             }
             let made = &views.made[&words];
             self.table_word(index, made.word);
@@ -3050,7 +3285,7 @@ impl HostHeap {
             } else {
                 self.clear_twin(index);
             }
-            self.keep_srv(index, made.kept.clone(), &made.view);
+            self.keep_srv(index, made.kept.clone(), &made.view, made.on.clone());
             Some(made.listed)
         })
     }
@@ -3108,15 +3343,23 @@ impl HostHeap {
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
-    fn keep(&self, index: u32, mut resource: Option<Cow<'_, ID3D12Resource>>) {
+    fn keep(&self, index: u32, resource: Option<Cow<'_, ID3D12Resource>>) {
+        self.keep_on(index, resource, None);
+    }
+
+    /// [`HostHeap::keep`] of a buffer view made on `copy`.
+    fn keep_on(&self, index: u32, mut resource: Option<Cow<'_, ID3D12Resource>>, copy: OnCopy) {
         self.note_release_view(index, 0);
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
-        let old = {
+        let (old, _copy) = {
             use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            replace_kept(&mut slot, &mut resource, Interface::as_raw)
+            (
+                replace_kept(&mut slot.resource, &mut resource, Interface::as_raw),
+                std::mem::replace(&mut slot.copy, copy),
+            )
         };
         // A running submission may still read the old resource through
         // this slot.
@@ -3127,7 +3370,101 @@ impl HostHeap {
 
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
-        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).resource.clone()
+    }
+
+    /// What slot `index`, made from the buffer view `view`, shows: the host
+    /// copy the view was made on, and the title range it reads there. Of a
+    /// view that reaches past its copy, what the copy holds: the slot shows
+    /// no more.
+    ///
+    /// The record of a slot says which view it shows, not which window the
+    /// view's memory was found in then: windows made later may be found for
+    /// the same view ([`crate::shadow::find`]) while the slot, its record as
+    /// it was, goes on showing the one it was made on.
+    pub(crate) fn slot_shows(&self, index: u32, view: &View) -> Shows {
+        use windows::core::Interface;
+        let Some((address, len)) = buffer_range(view).filter(|r| r.1 > 0) else {
+            return Shows::Other;
+        };
+        let copy = {
+            let Some(held) = self.kept.get(index as usize) else {
+                return Shows::Other;
+            };
+            let held = held.lock().unwrap_or_else(|e| e.into_inner());
+            let (Some(resource), Some(copy)) = (&held.resource, &held.copy) else {
+                return Shows::Other;
+            };
+            let Some(copy) = copy.upgrade() else {
+                return Shows::Dead;
+            };
+            if resource.as_raw() != copy.buffer.as_raw() {
+                return Shows::Other;
+            }
+            copy
+        };
+        if copy.gone() {
+            return Shows::Dead;
+        }
+        if copy.offset_in(address).is_none() {
+            return Shows::Other;
+        }
+        let len = len.min(copy.left(address));
+        Shows::Copy((copy, address, len))
+    }
+
+    /// The copy and range to bring up to date for slot `index`, if it shows
+    /// one ([`HostHeap::slot_shows`]); else what is found goes ([`buffer_copy`]).
+    pub(crate) fn slot_copy(&self, index: u32, view: &View) -> Option<CopyRange> {
+        match self.slot_shows(index, view) {
+            Shows::Copy(shown) => Some(shown),
+            Shows::Dead | Shows::Other => None,
+        }
+    }
+
+    /// [`HostHeap::slot_copy`] of title slot `index`, made from the record at
+    /// `handle`. One on a dead copy is made again on the copy found for it,
+    /// but not at once: the lists under way read the slot, and the copy found
+    /// may not hold their bytes. It has been brought up to date in the dead
+    /// one's place since the first look (the caller does that if this gives
+    /// `None`), and when all sent by then has run the slot goes over to it.
+    pub(crate) fn slot_copy_now(&self, index: u32, handle: u64, view: &View) -> Option<CopyRange> {
+        match self.slot_shows(index, view) {
+            Shows::Copy(shown) => return Some(shown),
+            Shows::Other => return None,
+            Shows::Dead => {}
+        }
+        let found = buffer_copy(view)?.0.id();
+        let frame = crate::frame::current();
+        let key = record_key(handle);
+        {
+            let mut dying = self.dying.lock().unwrap_or_else(|e| e.into_inner());
+            let same = dying.get(&index).copied().filter(|d| (d.key, d.found) == (key, found));
+            let Some(since) = same else {
+                // (Those nothing looked at any more.)
+                if dying.len() >= 1024 {
+                    dying.retain(|_, d| frame.saturating_sub(d.frame) < 256);
+                }
+                let sent = crate::host::submissions().0 + crate::queue::queued();
+                dying.insert(index, Dying { key, found, sent, frame });
+                return None;
+            };
+            if frame.saturating_sub(since.frame) < DYING_FRAMES || crate::host::submissions().1 < since.sent {
+                return None;
+            }
+            dying.remove(&index);
+        }
+        {
+            let _made = self.made.lock(index);
+            // (Written or made again meanwhile: what is there now counts.)
+            if key != 0 && self.made.get(index) == Some(key) && matches!(self.slot_shows(index, view), Shows::Dead) {
+                self.quick_is(index, 0);
+                self.made.set(index, 0);
+                DEAD_REMADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let view = self.mirror(index, handle, true)?;
+        self.slot_copy(index, &view)
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -3233,6 +3570,14 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.keep(index, None);
+    }
+
+    /// The heap, for `list` to bind, which notes that it does: such a list
+    /// is sent only once the records copied into the heap are made
+    /// (`crate::host::alone`).
+    pub(crate) fn bound_by(&self, list: &crate::host::HostList) -> ID3D12DescriptorHeap {
+        list.reads_title_heap();
+        self.heap.clone()
     }
 
     /// The shader-visible handle of slot `index`.
@@ -3521,7 +3866,14 @@ impl HostHeap {
             }
             return None;
         };
-        if shown != key {
+        let behind = self.is_behind(index);
+        #[cfg(any(test, feature = "diagnostics"))]
+        let left_out = !behind && self.filler_again(index, shown, &view);
+        if shown != key || behind {
+            #[cfg(any(test, feature = "diagnostics"))]
+            if left_out && !for_draw {
+                super::filler::counts::COUNTS.again.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
@@ -3550,6 +3902,7 @@ impl HostHeap {
                 let kin = kin(&old, &view);
                 if kin == Kin::Same {
                     KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.falls_behind(index, shown, &view);
                     drop(held);
                     self.unmake_stale(index, stale);
                     return Some(view);
@@ -3561,6 +3914,7 @@ impl HostHeap {
                     let kept = kin.kept(keep_shown());
                     rewritten(kin, kept);
                     if kept {
+                        self.falls_behind(index, shown, &view);
                         drop(held);
                         self.unmake_stale(index, stale);
                         return Some(view);
@@ -3599,6 +3953,8 @@ impl HostHeap {
                     self.put(index);
                     self.clear_twin(index);
                     self.keep(index, kept.map(Cow::Owned));
+                } else {
+                    self.falls_behind(index, shown, &view);
                 }
                 let late = Some(crate::frame::current());
                 let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, asked: crate::host::now_ms() };
@@ -3612,12 +3968,17 @@ impl HostHeap {
             if !self.sampler && is_texture_view(&view) {
                 note_before(index, shown, if later { "null, waits" } else { "at once" });
             }
+            #[cfg(any(test, feature = "diagnostics"))]
+            if left_out && for_draw {
+                super::filler::counts::COUNTS.remade.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
+            self.behind.remove(index);
             let kept = if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                make_shown(&view, self.at(index), self.twin(index))
             };
             // A texture the card had no memory for: the slot is not noted as
             // made from this record, so the next ask makes it again (it kept
@@ -3634,7 +3995,11 @@ impl HostHeap {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten().map(Cow::Owned));
+            // (The copy is held until the slot holds its buffer.)
+            let (kept, copy) = kept.unwrap_or_default();
+            let on = copy.as_ref().map(std::sync::Arc::downgrade);
+            self.keep_on(index, kept.map(Cow::Owned), on);
+            drop(copy);
             self.quick_is(index, if later || retry { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -3648,12 +4013,55 @@ impl HostHeap {
         self.made.get(index).unwrap_or(0) == 0
     }
 
+    /// Whether slot `index`, which may show the very view it is written with,
+    /// was written with another meanwhile ([`HostHeap::behind`]).
+    fn is_behind(&self, index: u32) -> bool {
+        super::filler::mode() == super::filler::Mode::Blank && self.behind.has(index)
+    }
+
+    /// Slot `index`, written with `view`, goes on showing the view of record
+    /// `shown`. Under the lock of `made`.
+    fn falls_behind(&self, index: u32, shown: u64, view: &View) {
+        use super::filler::{Mode, mode};
+        match mode() {
+            Mode::Keep => {}
+            // (The record it shows may be written again: no quick answer.)
+            Mode::Blank => {
+                self.behind.put(index);
+                self.quick_is(index, 0);
+            }
+            // As it would be without the garbage.
+            Mode::Check => {
+                if !self.filler_again(index, shown, view) {
+                    self.behind.put(index);
+                }
+            }
+        }
+    }
+
+    /// With `check`: whether slot `index`, which shows the view of record
+    /// `shown`, is written with `view`, the same but for garbage, and with no
+    /// other since it was made: what `VICTORY_VIEW_FILLER=0` takes for not
+    /// written.
+    fn filler_again(&self, index: u32, shown: u64, view: &View) -> bool {
+        super::filler::mode() == super::filler::Mode::Check
+            && shown != 0
+            && !self.behind.has(index)
+            && view_at(shown as u32, (shown >> 32) as u32).is_some_and(|old| super::filler::only_filler(&old, view))
+    }
+
     /// Slot `index` is made from record `key` and stays so (0: not). Under
     /// the lock of `made`.
     fn quick_is(&self, index: u32, key: u64) {
         if let Some(quick) = self.quick.get(index as usize) {
             quick.store(key, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// Whether slot `index` was made on `copy` (tests).
+    #[cfg(test)]
+    pub(crate) fn shows_copy_in_test(&self, index: u32, copy: &crate::shadow::Shadow) -> bool {
+        self.kept_in(index).is_some_and(|shown| shown == copy.buffer)
     }
 
     /// Whether slot `index` is backed by a made host descriptor (tests).
@@ -3801,7 +4209,7 @@ macro_rules! once {
 }
 
 /// A view description from its words, with the format as the host has it.
-fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+pub(super) fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
     // SAFETY: 40 bytes in the host's layout.
@@ -3882,7 +4290,7 @@ pub(crate) fn half_inexact(view: &View) -> Option<u32> {
     (!EXACT.contains(&format)).then_some(format)
 }
 
-fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+pub(super) fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
     // SAFETY: 40 bytes in the host's layout.
@@ -4003,7 +4411,8 @@ fn view_extent() -> bool {
 /// The host copy buffer view `view` reads, and the title range (address,
 /// bytes) it reads there; `None` for other views and empty ranges.
 ///
-/// The copy is the one the view's slot shows: [`make`] finds it by the
+/// The copy is the one the view's slot shows if it is made now (a slot made
+/// earlier may show another: [`HostHeap::slot_copy`]): [`make`] finds it by the
 /// whole buffer the view is of ([`buffer_extent`]). Looked up by the range
 /// the view reads, as it was, the copy is another one wherever the two
 /// lookups differ: for memory outside buffer objects, a view of a part of a
@@ -4049,6 +4458,13 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 
 /// The host resource a slot made by [`make`] views, if any.
 type Kept = Option<ID3D12Resource>;
+
+/// The same with the copy a buffer view of title memory was made on.
+type Shown = (Kept, Option<std::sync::Arc<crate::shadow::Shadow>>);
+
+fn shown_on(copy: std::sync::Arc<crate::shadow::Shadow>) -> Shown {
+    (Some(copy.buffer.clone()), Some(copy))
+}
 
 /// A structured buffer view (`first`, `count` elements of `stride` bytes,
 /// `offset` bytes into its host copy) as a raw view of the same bytes:
@@ -4222,7 +4638,7 @@ fn buffer_srv(
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
-) -> Option<Kept> {
+) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
     let mut shadow = crate::shadow::find(address, len)?;
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
@@ -4323,7 +4739,7 @@ fn buffer_srv(
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    Some(shadow)
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -4337,7 +4753,7 @@ fn buffer_uav(
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
-) -> Option<Kept> {
+) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
     let mut shadow = crate::shadow::find(address, len)?;
     let unit = {
         // SAFETY: a buffer view's union member.
@@ -4455,7 +4871,7 @@ fn buffer_uav(
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    Some(shadow)
 }
 
 /// Whether the host can make a shader (or unordered access) view of
@@ -4667,6 +5083,15 @@ fn make_twinned(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
+    make_shown(view, at, twin).map(|shown| shown.0)
+}
+
+/// [`make_twinned`], with the copy a buffer view was made on.
+fn make_shown(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<Shown> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -4680,7 +5105,7 @@ fn make_twinned(
                 // Renderer port 5: shaders read constant buffers as raw bytes
                 // through the twin; a constant buffer view there would be read
                 // raw, with no end on AMD.
-                return constant_twinned(&shadow.buffer, gpu, size, at, twin).then(|| Some(shadow.buffer.clone()));
+                return constant_twinned(&shadow.buffer, gpu, size, at, twin).then(|| (Some(shadow.buffer.clone()), None));
             }
             if gpu % 256 != 0 {
                 once!(
@@ -4700,7 +5125,7 @@ fn make_twinned(
                     device.CreateConstantBufferView(Some(&desc), twin);
                 }
             }
-            Some(Some(shadow.buffer.clone()))
+            Some((Some(shadow.buffer.clone()), None))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
@@ -4780,11 +5205,11 @@ fn make_twinned(
                         at,
                     )
                 };
-                Some(Some(texture.clone()))
+                Some((Some(texture.clone()), None))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at, twin)
+                buffer_srv(data as u64, len, srv_desc(desc), at, twin).map(shown_on)
             } else {
                 None
             }
@@ -4794,7 +5219,7 @@ fn make_twinned(
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at, twin)
+                        buffer_uav(data as u64, len, uav_desc(desc), at, twin).map(shown_on)
                     }
                     _ => None,
                 };
@@ -4842,7 +5267,7 @@ fn make_twinned(
                     at,
                 )
             };
-            Some(Some(texture.clone()))
+            Some((Some(texture.clone()), None))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
@@ -4853,17 +5278,17 @@ fn make_twinned(
             };
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some(None)
+            Some((None, None))
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some(None)
+            Some((None, None))
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make(&view, at);
+                return make_shown(&view, at, None);
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
@@ -4898,9 +5323,9 @@ fn make_twinned(
                 return None;
             }
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at, twin)
+                buffer_uav(address, len, uav_desc(words), at, twin).map(shown_on)
             } else {
-                buffer_srv(address, len, srv_desc(words), at, twin)
+                buffer_srv(address, len, srv_desc(words), at, twin).map(shown_on)
             }
         }
     }
@@ -5202,6 +5627,14 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
             }
         }
     }
+}
+
+/// Tests: held by those that note memory for the passes or run one, which
+/// takes the notes of all.
+#[cfg(test)]
+pub(crate) fn notes_in_test() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -5549,6 +5982,7 @@ mod tests {
     /// filling that got everything starts the count anew.
     #[test]
     fn a_short_filling_is_looked_at_again_a_few_times() {
+        let _notes = super::notes_in_test();
         // An address no other test names.
         let start = 0x7fee_1234_0000u64;
         let pending = || super::SHORT.lock().unwrap().0.remove(&start);
@@ -6367,7 +6801,7 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         // newest, oldest, newest, oldest, and so on
         assert_eq!(order, [5, 10, 17, 11, 16, 12, 15, 13, 14]);
         assert_eq!(q.due(9, 2).len(), 2);
-        assert_eq!(q.census(9), [9, 9, 0, 0, 8]);
+        assert_eq!(q.census(9), [9, 9, 0, 0, 8, 0, 9, 0]);
         // Slot 17's memory is not mapped: again next frame, then in 2, 4, 4.
         let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
         let w17 = write(&q, 17);
@@ -6406,6 +6840,147 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         q.written(98, 14, 16, false);
         assert!(!q.due(15, 100).iter().any(|d| d.0 == 98));
         assert!(q.due(16, 100).iter().any(|d| d.0 == 98));
+    }
+
+    /// Twelve thousand slots uploaded in one frame, whichever slots those
+    /// are: with `VICTORY_LOOKS_EVEN` their looks, once the waits are 60
+    /// frames, are spread over those 60 (200 a frame on average); without it
+    /// all come in one frame.
+    #[test]
+    fn even_looks_come_in_no_burst() {
+        const SLOTS: u32 = 12_000;
+        const EVERY: u64 = 60;
+        for (even, apart) in [(false, 1), (true, 1), (true, 3), (true, 4), (true, 60)] {
+            crate::draw::LOOKS_EVEN_IN_TEST.set(Some(even));
+            let mut q = TextureQueue::default();
+            for slot in 0..SLOTS {
+                q.written(slot * apart, 0, 0, false);
+            }
+            for (slot, write) in q.due(0, usize::MAX) {
+                q.recheck(slot, write, 4, (0x1000, 0x2000), 5, 0, 0, false);
+            }
+            let (mut most, mut in_all) = (0, 0);
+            // (The waits of both are through by then.)
+            const FROM: u64 = 1200;
+            for frame in 1..FROM + EVERY {
+                let due = q.due(frame, usize::MAX);
+                if frame >= FROM {
+                    most = most.max(due.len());
+                    in_all += due.len();
+                }
+                for (slot, write) in due {
+                    let (.., print, looks, uploaded, _) = q.checked(slot).unwrap();
+                    let wait = crate::draw::next_look(looks, false, Some(slot)).unwrap();
+                    q.recheck(slot, write, frame + wait, (0x1000, 0x2000), print, (looks + 1).min(4), uploaded, false);
+                }
+            }
+            crate::draw::LOOKS_EVEN_IN_TEST.set(None);
+            assert_eq!(in_all, SLOTS as usize, "each once in 60 frames");
+            match even {
+                true => assert!(most <= 260, "{most} in one frame, {apart} apart"),
+                false => assert_eq!(most, SLOTS as usize),
+            }
+        }
+    }
+
+    /// The counts tell a wait for memory from the looks at a texture on the
+    /// card: what is noted of a slot brought up to date is over, a change
+    /// counts from when it was told, and only a slot never uploaded waits for
+    /// its memory.
+    #[test]
+    fn an_uploaded_slot_waits_for_nothing() {
+        let mut q = TextureQueue::default();
+        let uploaded = |q: &mut TextureQueue, index, due| {
+            let write = q.slots[&index].write;
+            q.recheck(index, write, due, (0x1000, 0x2000), 5, 0, 1, false);
+        };
+        let back = |q: &mut TextureQueue, index, ms| {
+            let w = q.slots.get_mut(&index).unwrap();
+            (w.since, w.away) = (w.since.min(ms), w.away.min(ms));
+        };
+        // Written, its memory away, then uploaded.
+        q.written(7, 1, 0, false);
+        let write = q.slots[&7].write;
+        q.later(7, write, 1, 4);
+        let (since, waited, away) = q.since(7).unwrap();
+        assert!(since != 0 && waited && away != 0);
+        assert_eq!(q.census(2)[..4], [1, 1, 1, 0]);
+        back(&mut q, 7, 1);
+        // (A write while it waits goes on with the wait.)
+        q.written(7, 2, 0, false);
+        assert_eq!(q.since(7), Some((1, true, 1)));
+        uploaded(&mut q, 7, 6);
+        assert_eq!(q.since(7), Some((0, false, 0)), "up to date");
+        assert_eq!(q.census(6), [1, 1, 0, 0, 0, 0, 0, 1], "a look at an uploaded one, not a wait");
+        // A change told 300 frames on: since now, its memory there.
+        let asked = crate::host::now_ms();
+        q.changed(7, 300, 301);
+        let (since, waited, away) = q.since(7).unwrap();
+        assert!(since >= asked.max(1) && since <= TextureQueue::now());
+        assert_eq!((waited, away), (false, 0));
+        // Written again after its upload: so too.
+        uploaded(&mut q, 7, 400);
+        q.written(7, 500, 0, false);
+        let (since, waited, _) = q.since(7).unwrap();
+        assert!(since != 0 && !waited);
+        // An uploaded one whose memory went was brought up to date before.
+        uploaded(&mut q, 7, 600);
+        let write = q.slots[&7].write;
+        q.later(7, write, 600, 4);
+        assert_eq!(q.since(7).map(|s| (s.0, s.1)), Some((0, false)));
+        assert_eq!(q.census(601)[2], 0, "uploaded before");
+        // Asked for again by the audit, with no fingerprint: on the card.
+        let write = q.slots[&7].write;
+        q.recheck(7, write, 610, (0x1000, 0x2000), 0, 1, 1, false);
+        assert_eq!(q.census(610), [1, 1, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(q.since(7), Some((0, false, 0)));
+    }
+
+    /// The oldest due slot is counted from when it became due, and the due
+    /// ones by kind.
+    #[test]
+    fn due_slots_are_counted_by_kind_and_from_when_they_became_due() {
+        let mut q = TextureQueue::default();
+        for slot in 1..=4 {
+            q.written(slot, 10, 0, false);
+        }
+        let write = |q: &TextureQueue, slot: u32| q.slots[&slot].write;
+        // 1: uploaded whole, next look at frame 60; 2: in part, again at 55;
+        // 3: away, again at 12; 4: never looked at.
+        let w = write(&q, 1);
+        q.recheck(1, w, 60, (0x1000, 0x2000), 5, 2, 10, false);
+        assert_eq!(q.census(62), [4, 4, 0, 0, 52, 0, 3, 1]);
+        let w = write(&q, 2);
+        q.partly(2, w, 55, 4096);
+        let w = write(&q, 3);
+        q.later(3, w, 11, 4);
+        assert_eq!(q.census(62), [4, 4, 1, 1, 52, 0, 2, 2]);
+        q.remove(4);
+        assert_eq!(q.census(62)[4], 50, "slot 3, due from 12");
+        q.remove(3);
+        assert_eq!(q.census(62), [2, 2, 0, 1, 7, 0, 0, 2]);
+        // Memory told of under slot 1: due since 60 all the same.
+        q.changed(1, 61, 62);
+        assert_eq!(q.census(62), [2, 2, 0, 1, 7, 1, 0, 1]);
+        q.remove(2);
+        assert_eq!(q.census(62)[4], 2);
+        // Looked at: no notice any more. Written anew: from that frame.
+        let w = write(&q, 1);
+        q.later(1, w, 62, 4);
+        assert_eq!(q.census(63), [1, 1, 1, 0, 0, 0, 1, 0]);
+        q.written(1, 63, 70, false);
+        assert_eq!(q.census(72)[4], 2, "due from 70");
+        // Not served and written again and again: still due from 70.
+        q.written(1, 80, 0, false);
+        q.written(1, 90, 95, false);
+        assert_eq!(q.census(99)[4], 29);
+        // Held back for room on the card, and back with room.
+        let w = write(&q, 1);
+        q.hold(1, w, 100);
+        assert_eq!(q.census(99)[1], 0);
+        assert_eq!(q.census(101)[4], 1);
+        q.room(80);
+        assert_eq!(q.census(83)[4], 3);
     }
 
     /// Slots held back for lack of room on the card are not handed out
@@ -6489,6 +7064,440 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert!(spans.note(8, at + 0x900, at + 0x2900, false).is_empty());
         assert_eq!(spans.by_slot.get(&8), None);
         assert_eq!(spans.by_slot.len(), 3);
+    }
+
+    /// `VICTORY_STALE_TEXTURES=apart`: textures smaller than a block packed
+    /// side by side in it (two of 0x300 bytes, 0xd00 apart) stay, written in
+    /// any order and again; one that overlaps another replaces it, as does one
+    /// at the same start. The default rule makes each of the two stale.
+    #[test]
+    fn small_textures_beside_one_another_stay_when_asked() {
+        let (a, b) = (0xb_4945_e300u64, 0xb_4945_f000u64);
+        let mut spans = Spans { rule: Rule::Apart, ..Default::default() };
+        apart();
+        for _ in 0..3 {
+            assert!(spans.note(1, a, a + 0x300, true).is_empty());
+            assert!(spans.note(2, b, b + 0x300, true).is_empty());
+            // Touching on both sides is not over.
+            assert!(spans.note(3, a + 0x300, a + 0x400, true).is_empty());
+            assert!(spans.note(4, a - 0x100, a, true).is_empty());
+        }
+        // Slots 2, 3 and 4 found 1, 2 and 3 of them in their block; the same
+        // views again are no writes.
+        assert_eq!(apart(), [6, 0]);
+        let mut all = spans.slots_in(0, u64::MAX);
+        all.sort_unstable();
+        assert_eq!(all, [1, 2, 3, 4]);
+        // Over one byte of slot 1's, from before it and from inside it.
+        assert_eq!(spans.note(5, a + 0x2ff, a + 0x300, true), [1]);
+        assert_eq!(spans.note(6, b - 0x100, b + 1, true), [2]);
+        // The same start with another length: stale, and a draw's is left out.
+        assert!(spans.note(7, b - 0x100, b, false).is_empty());
+        assert_eq!(spans.by_slot.get(&7), None);
+        assert_eq!(spans.note(8, b - 0x100, b, true), [6]);
+        // Not told by a draw, beside: put in.
+        assert!(spans.note(9, b + 0x10, b + 0x20, false).is_empty());
+        assert_eq!(spans.by_slot.get(&9), Some(&(b + 0x10)));
+        let mut start = Spans::default();
+        apart();
+        assert!(start.note(1, a, a + 0x300, true).is_empty());
+        assert_eq!(apart(), [0, 0]);
+        assert_eq!(start.note(2, b, b + 0x300, true), [1]);
+        assert_eq!(start.note(1, a, a + 0x300, true), [2]);
+        // Each counted as it went stale; not one over another, nor a draw's.
+        assert_eq!(apart(), [2, 0]);
+        assert_eq!(start.note(3, a + 0x100, a + 0x400, true), [1]);
+        assert!(start.note(4, b, b + 0x300, false).is_empty());
+        assert_eq!(apart(), [0, 0]);
+    }
+
+    /// What this thread counted ([`STALE_APART`]) since the last call.
+    fn apart() -> [u64; 2] {
+        APART_IN_TEST.take()
+    }
+
+    /// What `VICTORY_STALE_TEXTURES` says, and the two a run may change
+    /// between.
+    #[test]
+    fn the_rule_is_what_the_variable_says() {
+        assert_eq!(rule_of(None), Rule::Start);
+        assert_eq!(rule_of(Some("1")), Rule::Start);
+        assert_eq!(rule_of(Some("apart")), Rule::Apart);
+        assert_eq!(rule_of(Some("overlap")), Rule::Overlap);
+        assert_eq!(rule_of(Some("0")), Rule::Never);
+        assert_eq!([false, true].map(picked_rule), [Rule::Start, Rule::Apart]);
+    }
+
+    /// The rule `rule` on this thread.
+    fn with_rule<T>(rule: Rule, f: impl FnOnce() -> T) -> T {
+        RULE_IN_TEST.set(Some(rule));
+        let out = f();
+        RULE_IN_TEST.set(None);
+        out
+    }
+
+    /// `VICTORY_VIEW_FILLER` as `mode` on this thread.
+    fn with_filler<T>(mode: super::super::filler::Mode, f: impl FnOnce() -> T) -> T {
+        use super::super::filler::MODE_IN_TEST;
+        MODE_IN_TEST.set(Some(mode));
+        let out = f();
+        MODE_IN_TEST.set(None);
+        out
+    }
+
+    /// A 64x64 BC7 texture's view at `address`, with garbage `g` in the words
+    /// that mean nothing.
+    fn view_2d(address: u64, width: u32, g: u32) -> View {
+        let (low, high) = (address as u32, (address >> 32) as u32);
+        View::Placed(
+            false,
+            [3, g, 0, 0, width, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, g],
+            [98, 4, 0x1688, g, 0, 1, 0, 0, g, g, low, high, g, g, g, g],
+        )
+    }
+
+    /// The heap goes by the rule: a view at address 0 (counted) has no span
+    /// with `apart`, is not marked as in them and leaves the bounds of all
+    /// spans alone. Two small textures in one
+    /// block: the second makes the first stale (counted), or does not.
+    #[test]
+    fn the_heap_goes_by_the_rule() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _notes = super::notes_in_test();
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let spans = |slot: u32| {
+            let placed = heap.placed.lock().unwrap();
+            let held = (placed.by_slot.get(&slot).copied(), placed.first.contains_key(&slot));
+            (held, heap.spanned.has(slot))
+        };
+        apart();
+        with_rule(Rule::Apart, || {
+            assert!(heap.note_buffer(1, Some(&view_2d(0, 64, 0)), false).is_empty());
+            assert!(heap.note_buffer(2, Some(&view_2d(0, 128, 0)), false).is_empty());
+            // (A draw's is not counted.)
+            assert!(heap.note_buffer(2, Some(&view_2d(0, 128, 0)), true).is_empty());
+            assert_eq!([spans(1), spans(2)], [((None, false), false); 2]);
+            assert_ne!(SPANNED[0].load(Relaxed), 0);
+            // One that had a span leaves it.
+            let at = 0x7feb_0000_0000u64;
+            assert!(heap.note_buffer(3, Some(&view_2d(at, 64, 0)), false).is_empty());
+            assert_eq!(spans(3), ((Some(at), true), true));
+            assert!(heap.note_buffer(3, Some(&view_2d(0, 64, 0)), false).is_empty());
+            assert_eq!(spans(3), ((None, false), false));
+        });
+        assert_eq!(apart(), [0, 3]);
+        // 4x4 BC7 in the layout of 256-byte blocks (the ones of 4 KiB and more
+        // can be beside no other in one block of 4 KiB), beside one another.
+        let texture = [3, 0, 0, 0, 4, 0, 4, 0x1_0001, 98, 1, 0, 0x101, 0, 0];
+        let small = |address: u64| {
+            let mut desc = [0u32; 16];
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, texture, desc)
+        };
+        let at = 0x7feb_1000_0000u64;
+        let bytes = crate::resource::placed_bytes(&texture).unwrap();
+        assert!(bytes < HEAD, "{bytes}");
+        with_rule(Rule::Apart, || {
+            assert!(heap.note_buffer(4, Some(&small(at)), false).is_empty());
+            assert!(heap.note_buffer(5, Some(&small(at + bytes)), false).is_empty());
+        });
+        assert_eq!(apart(), [1, 0]);
+        with_rule(Rule::Start, || {
+            assert!(heap.note_buffer(6, Some(&small(at + 0x10_0000)), false).is_empty());
+            assert_eq!(heap.note_buffer(7, Some(&small(at + 0x10_0000 + bytes)), false), [(6, 0)]);
+        });
+        assert_eq!(apart(), [1, 0]);
+    }
+
+    /// A slot shows V, is written with W (kept on V) and with V again before
+    /// W is made. With `VICTORY_VIEW_FILLER=0` all that is known of it is V's
+    /// again and it is made anew, as without the switch where V comes with
+    /// other garbage. Without this its span was W's, so that another texture
+    /// at W's place made null the slot that shows V.
+    #[test]
+    fn a_slot_written_back_to_what_it_shows_is_noted_again() {
+        use super::super::filler::Mode;
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let (a, b) = (0x7fea_0000_0000u64, 0x7fea_1000_0000u64);
+        let record = [0u64; 4];
+        let handle = record.as_ptr() as u64;
+        let write = |view: View| {
+            let [i, generation] = super::super::words_for(view);
+            // SAFETY: the record above.
+            unsafe { (handle as *mut [u32; 3]).write_volatile([VIEW_TAG, i, generation]) };
+            u64::from(generation) << 32 | u64::from(i)
+        };
+        let start = |slot: u32| heap.placed.lock().unwrap().by_slot.get(&slot).copied();
+        let due = || -> Vec<(u32, u64)> { heap.texture_slots_due(u64::MAX, 8).0.into_iter().map(|d| (d.0, d.1)).collect() };
+        let shows = |key: u64| {
+            let _held = heap.made.lock(1);
+            heap.made.set(1, key);
+            heap.quick_is(1, key);
+        };
+        // With the switch, and as it is without it for the same and for other
+        // garbage (`again`: V's on its second write).
+        for (mode, again, noted) in [(Mode::Blank, 7, true), (Mode::Blank, 5, true), (Mode::Keep, 5, false), (Mode::Keep, 7, true)] {
+            with_filler(mode, || {
+                heap.note_buffer(1, None, false);
+                let key = write(view_2d(a, 64, 5));
+                // Made from V.
+                heap.note_buffer(1, Some(&view_2d(a, 64, 5)), false);
+                shows(key);
+                // Written again with nothing between: nothing to do.
+                let before = due();
+                heap.mirror(1, handle, false);
+                if mode == Mode::Blank {
+                    write(view_2d(a, 64, 9));
+                    heap.mirror(1, handle, false);
+                }
+                assert_eq!(due(), before, "not looked at again");
+                assert!(!heap.behind.has(1));
+                // W: kept on V, and in the spans and the queue as W.
+                write(view_2d(b, 64, 5));
+                heap.mirror(1, handle, false);
+                assert_eq!((heap.made.get(1), start(1)), (Some(key), Some(b)));
+                let w = due();
+                assert_ne!(w, before);
+                assert_eq!(heap.behind.has(1), mode == Mode::Blank);
+                // V again.
+                write(view_2d(a, 64, again));
+                heap.mirror(1, handle, false);
+                assert_eq!(heap.made.get(1), Some(key), "shows V");
+                assert_eq!(start(1), Some(if noted { a } else { b }), "{mode:?}");
+                assert_eq!(due() != w, noted, "in the queue as written now");
+                if mode == Mode::Blank {
+                    assert!(heap.behind.has(1), "made anew by the next draw or pass");
+                    assert!(!heap.texture_slot_made_from(1, handle));
+                    assert!(heap.texture_slot_shows_other(1, handle), "until its upload has run");
+                    assert_eq!(heap.quick[1].load(std::sync::atomic::Ordering::Relaxed), 0);
+                }
+                // Another texture at W's place: the slot that shows V goes on
+                // showing it, where it was noted.
+                let stale = heap.note_buffer(2, Some(&view_2d(b, 128, 0)), false);
+                assert_eq!(stale, if noted { vec![] } else { vec![(1, key)] }, "{mode:?}");
+                heap.note_buffer(2, None, false);
+                // And one at V's place makes it stale.
+                let stale = heap.note_buffer(2, Some(&view_2d(a, 128, 0)), false);
+                assert_eq!(stale, if noted { vec![(1, key)] } else { vec![] }, "{mode:?}");
+                heap.note_buffer(2, None, false);
+                // The draw that reads it: made, and nothing left to do.
+                if mode == Mode::Blank {
+                    let key = write(view_2d(a, 64, again));
+                    heap.mirror(1, handle, true);
+                    assert_eq!((heap.made.get(1), heap.behind.has(1)), (Some(key), false));
+                    assert_eq!(heap.quick[1].load(std::sync::atomic::Ordering::Relaxed), key);
+                }
+                heap.note_buffer(1, None, false);
+                shows(0);
+                heap.behind.remove(1);
+            });
+        }
+    }
+
+    /// `check` counts what `0` would leave out, where that is decided: a
+    /// record that came by a copy, and each write of a slot that goes on
+    /// showing the view; not a write of another view, nor the view again
+    /// after one.
+    #[test]
+    fn check_counts_where_a_slot_is_looked_at() {
+        use super::super::filler::{Mode, counts::COUNTS};
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let (a, b) = (0x7fe9_0000_0000u64, 0x7fe9_1000_0000u64);
+        let records = [[0u64; 4]; 2];
+        let [handle, elsewhere] = [0, 1].map(|k: usize| records[k].as_ptr() as u64);
+        let create = |view: View, at: u64| {
+            let View::Placed(false, resource, desc) = view else { unreachable!() };
+            super::super::create_placed_srv(std::ptr::null(), &resource, &desc, at);
+        };
+        // (No other test on a heap sets `check`.)
+        let counted = || [COUNTS.again.load(Relaxed), COUNTS.remade.load(Relaxed)];
+        with_filler(Mode::Check, || {
+            let first = counted();
+            let more = |again: u64, remade: u64| [first[0] + again, first[1] + remade];
+            create(view_2d(a, 64, 1), handle);
+            let key = record_key(handle);
+            heap.mirror(1, handle, false);
+            heap.made.set(1, key);
+            heap.mirror(1, handle, false);
+            assert_eq!(counted(), more(0, 0), "the same record");
+            // Created in a slot of no shader-visible heap and copied here.
+            create(view_2d(a, 64, 2), elsewhere);
+            assert_eq!(counted(), more(0, 0));
+            super::super::copy_simple(std::ptr::null(), 1, handle, elsewhere, 0);
+            heap.mirror(1, handle, false);
+            assert_eq!(counted(), more(1, 0));
+            create(view_2d(a, 64, 3), handle);
+            heap.mirror(1, handle, false);
+            assert_eq!((counted(), heap.made.get(1)), (more(2, 0), Some(key)));
+            // W and V again: `0` looks at that, too.
+            create(view_2d(b, 64, 3), handle);
+            heap.mirror(1, handle, false);
+            create(view_2d(a, 64, 4), handle);
+            heap.mirror(1, handle, false);
+            assert_eq!(counted(), more(2, 0));
+            // Made; and for a draw that finds other garbage there.
+            heap.mirror(1, handle, true);
+            assert_eq!(counted(), more(2, 0));
+            create(view_2d(a, 64, 5), handle);
+            heap.mirror(1, handle, true);
+            assert_eq!(counted(), more(2, 1));
+            heap.mirror(1, handle, true);
+            assert_eq!(counted(), more(2, 1));
+        });
+        with_filler(Mode::Keep, || {
+            let first = counted();
+            create(view_2d(a, 64, 6), handle);
+            heap.mirror(1, handle, false);
+            assert_eq!(counted(), first, "nothing is counted without the switch");
+        });
+        // The same with `0`: not looked at at all.
+        with_filler(Mode::Blank, || {
+            create(view_2d(a, 64, 7), handle);
+            heap.mirror(1, handle, true);
+            let key = heap.made.get(1);
+            let queued = || -> Vec<u64> { heap.texture_slots_due(u64::MAX, 8).0.into_iter().map(|d| d.1).collect() };
+            let before = queued();
+            create(view_2d(a, 64, 8), elsewhere);
+            super::super::copy_simple(std::ptr::null(), 1, handle, elsewhere, 0);
+            assert_eq!(heap.mirror(1, handle, false), Some(view_2d(a, 64, 0)));
+            assert_eq!((heap.made.get(1), queued()), (key, before));
+        });
+    }
+
+    /// What the heap shows, made by [`make`] itself from a record (textures of
+    /// the title's memory, buffers there), is the same bytes for views of
+    /// other garbage and for the one without, and another for another level or
+    /// element.
+    #[test]
+    fn a_slot_is_made_the_same_without_the_garbage() {
+        use super::super::filler::Mode;
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let memory = vec![0u8; 4 << 20];
+        let base = (memory.as_ptr() as u64).next_multiple_of(64 << 10);
+        let bytes = |view: &View| {
+            let kept = make(view, heap.cpu(0)).unwrap_or_else(|| panic!("made: {view:?}"));
+            let mut bytes = vec![0u8; heap.step as usize];
+            assert!(crate::host::read_into(heap.cpu(0).ptr as *const u8, &mut bytes));
+            // (Held, so that the next one is of the same resource.)
+            (kept, bytes)
+        };
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        // Dimension of the view, whether unordered, the resource's dimension,
+        // depth or layers and levels, format; the union's words for the view
+        // and for another.
+        type Case = (u32, bool, u32, u32, u32, Vec<u32>, Vec<u32>);
+        let cases: [Case; 6] = [
+            (4, false, 3, 0x4_0001, 28, vec![1, 2, 0, 0], vec![0, 2, 0, 0]),
+            (5, false, 3, 0x1_0006, 28, vec![0, 1, 1, 2, 0, 0], vec![0, 1, 2, 2, 0, 0]),
+            (9, false, 3, 0x2_0006, 28, vec![1, 1, 0], vec![0, 2, 0]),
+            (8, false, 4, 0x2_0004, 28, vec![1, 1, 0], vec![0, 2, 0]),
+            (1, false, 1, 0x1_0001, 0, vec![16, 0, 64, 0, 0], vec![32, 0, 64, 0, 0]),
+            (1, true, 1, 0x1_0001, 0, vec![16, 0, 64, 0, 0, 0, 0], vec![32, 0, 64, 0, 0, 0, 0]),
+        ];
+        for (n, (dimension, unordered, resource, layers, format, union, other)) in cases.into_iter().enumerate() {
+            let address = base + n as u64 * 0x8_0000;
+            let mut view = |union: &[u32]| {
+                let mut r: [u32; 14] = std::array::from_fn(|_| next());
+                let buffer = resource == 1;
+                r[0] = resource;
+                r[2..13].copy_from_slice(&[0, 0, if buffer { 4096 } else { 64 }, 0, if buffer { 1 } else { 64 }, layers, format, 1, 0, 0, 0]);
+                if buffer {
+                    r[11] = 1; // row major
+                }
+                let mut d: [u32; 16] = std::array::from_fn(|_| next());
+                (d[0], d[1], d[2]) = (if buffer { 42 } else { format }, dimension, if unordered { d[2] } else { 5768 });
+                let at = if unordered { 2 } else { 4 };
+                d[at..at + union.len()].copy_from_slice(union);
+                (d[10], d[11]) = (address as u32, (address >> 32) as u32);
+                View::Placed(unordered, r, d)
+            };
+            let first = view(&union);
+            let (kept, made) = bytes(&first);
+            assert_ne!(made, vec![0; heap.step as usize]);
+            for _ in 0..4 {
+                let garbage = view(&union);
+                let blank = super::super::filler::named(garbage.clone(), Mode::Blank);
+                assert_ne!(garbage, blank);
+                assert_eq!(bytes(&garbage).1, made, "{garbage:?}");
+                assert_eq!(bytes(&blank).1, made, "{blank:?}");
+            }
+            let another = super::super::filler::named(view(&other), Mode::Blank);
+            assert_ne!(bytes(&another).1, made, "another view, dimension {dimension}, unordered {unordered}");
+            drop(kept);
+        }
+        // SAFETY: a plain device query.
+        unsafe { host().unwrap().device.GetDeviceRemovedReason() }.unwrap();
+        eprintln!("made the same on the host device: 6 kinds of view");
+    }
+
+    /// Everywhere but in one block (and at address 0) `apart` is the default
+    /// rule: the same slots stale and left over any writes of textures of 4 KiB
+    /// and more on 4 KiB. With smaller ones it makes a part of them stale, each
+    /// of which shares bytes or its start with the view written.
+    #[test]
+    fn apart_is_the_default_rule_but_inside_a_block() {
+        let mut x = 0x1357_9bdfu64;
+        let mut next = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 8) % n
+        };
+        let rules = [Rule::Start, Rule::Apart];
+        let mut whole = rules.map(|rule| Spans { rule, ..Default::default() });
+        let mut made = 0;
+        for _ in 0..5_000 {
+            let (slot, start) = (next(64) as u32, 0x1_0000 + next(48) * 0x1000);
+            let (end, newer) = (start + (1 + next(12)) * 0x1000, next(4) > 0);
+            let [a, b] = [0, 1].map(|i: usize| whole[i].note(slot, start, end, newer));
+            made += a.len();
+            assert_eq!(a, b);
+            assert_eq!(whole[0].by_start, whole[1].by_start);
+        }
+        assert!(made > 100, "{made}");
+        let mut spans = Spans { rule: Rule::Apart, ..Default::default() };
+        let mut held = std::collections::HashMap::<u32, (u64, u64)>::new();
+        for _ in 0..5_000 {
+            let (slot, start) = (next(64) as u32, 0x1_0000 + next(512) * 0x100);
+            let end = start + (1 + next(24)) * 0x100;
+            for stale in spans.note(slot, start, end, true) {
+                let (at, to) = held.remove(&stale).expect("a slot that held one");
+                assert!(at == start || (at < end && start < to));
+            }
+            held.insert(slot, (start, end));
+        }
+    }
+
+    /// `VICTORY_STALE_TEXTURES=apart`: views at address 0 (no memory placed
+    /// yet) have no span, make nothing stale and are made stale by nothing; a
+    /// slot that had a span and is written with one leaves it. By the default
+    /// rule each makes the one before it stale.
+    #[test]
+    fn views_at_address_zero_have_no_span_when_asked() {
+        let mut spans = Spans { rule: Rule::Apart, ..Default::default() };
+        assert!(spans.note(501, 0, 0x40_0000, true).is_empty());
+        assert!(spans.note(502, 0, 0x60_0000, true).is_empty());
+        assert!(spans.note(504, 0x10000, 0x20000, true).is_empty());
+        assert!(spans.note(504, 0, 0x20000, true).is_empty());
+        assert!(spans.by_slot.is_empty() && spans.by_start.is_empty());
+        let mut start = Spans::default();
+        assert!(start.note(501, 0, 0x40_0000, true).is_empty());
+        assert_eq!(start.note(502, 0, 0x60_0000, true), [501]);
     }
 
     /// A slot written with another texture leaves its old span; the same
@@ -6638,10 +7647,27 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert!(spans.by_start.is_empty() && spans.by_slot.is_empty());
     }
 
+    /// A slot whose texture's upload ahead of the lists was left out, and
+    /// which the pass had marked done, is due again in its own heap.
+    #[test]
+    fn a_slot_whose_upload_ahead_was_left_out_is_due_again() {
+        let (Some(heap), Some(other)) = (HostHeap::new(false, 8), HostHeap::new(false, 8)) else {
+            return; // no host GPU
+        };
+        let slots = |heap: &HostHeap, at: u64| -> Vec<u32> { heap.texture_slots_due(at, 8).0.into_iter().map(|d| d.0).collect() };
+        LEFT_OUT.lock().unwrap().push((std::ptr::from_ref::<HostHeap>(&heap) as usize, 3));
+        assert_eq!(other.texture_slots_left_out(50), 0);
+        assert_eq!(heap.texture_slots_left_out(50), 1);
+        assert!(slots(&heap, 50).is_empty() && slots(&other, 51).is_empty());
+        assert_eq!(slots(&heap, 51), [3]);
+        assert_eq!(heap.texture_slots_left_out(51), 0);
+    }
+
     /// Memory the runtime maps under a slot's texture makes the slot due
     /// again from the next frame; a stale slot leaves the queue.
     #[test]
     fn remapped_memory_makes_its_texture_slots_due() {
+        let _notes = super::notes_in_test();
         let Some(heap) = HostHeap::new(false, 8) else {
             return; // no host GPU
         };
@@ -6854,6 +7880,31 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(device_removed(), None);
     }
 
+    /// Many ranges at once leave the allocator as one after another does:
+    /// what is free, what is taken, and what it gives next; also ranges that
+    /// end past its end, that are its neighbours and that are free already.
+    #[test]
+    fn many_ranges_go_back_as_one_by_one() {
+        let heaps = || Some((HostHeap::new(false, 4)?, HostHeap::new(false, 4)?));
+        let Some((one, many)) = heaps() else { return };
+        for heap in [&one, &many] {
+            assert_eq!(heap.dynamic(2000), Some(4));
+        }
+        let ranges: Vec<(u32, u32)> = (0..600).map(|i| (4 + i * 3, 1 + i % 3)).chain([(0, 2), (40, 5), (4 + one.dynamic - 2, 9)]).collect();
+        for &(first, n) in &ranges {
+            one.release(first, n, false);
+        }
+        many.release_many(&ranges);
+        let state = |heap: &HostHeap| {
+            let taken: Vec<bool> = heap.next.lock().unwrap().1.iter().copied().take(4000).collect();
+            (heap.free.load(std::sync::atomic::Ordering::Relaxed), taken)
+        };
+        assert!(state(&one) == state(&many));
+        for n in [1, 2, 3, 1, 7] {
+            assert_eq!(one.dynamic(n), many.dynamic(n));
+        }
+    }
+
     #[test]
     fn dynamic_slots_are_held_until_released() {
         let Some(heap) = HostHeap::new(false, 4) else {
@@ -6916,6 +7967,8 @@ struct ListView {
     at: u32,
     twin: bool,
     kept: Kept,
+    /// The copy it was made on.
+    on: OnCopy,
     listed: Listed,
     /// Its dword in the table by slot ([`slot_word`]).
     word: u32,
