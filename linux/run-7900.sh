@@ -18,6 +18,8 @@
 #   ./run-victory.sh warm --used  (builds them ahead, between runs).
 # Unplug the controller for the first 40 s so the intro is skipped.
 cd "$(dirname "$0")"
+# No core dumps: a crash of the ~20 GB game process froze the PC while systemd-coredump wrote it (11-30).
+ulimit -c 0
 # Caches and saves: beside this script, or outside VIctory's source tree when
 # it lies in one (as run-victory.sh decides).
 if [ -e "$PWD/../.victory-root" ]; then
@@ -139,6 +141,11 @@ exe="${EXE:-$exe}"
 hwlog="$LOG"
 [ "${NO_HW_LOG:-0}" = 1 ] || python3 -I "$PWD/hw-log.py" "${hwlog%.log}-hw.tsv" 180 >/dev/null 2>&1 &
 [ -n "${SECS:-}" ] && run=(timeout "$SECS" "${run[@]}")
+# A setting already in the environment (OVERRIDE, PLAY_EXTRA) wins over these defaults
+# (before 2026-11-30 the defaults overwrote it: VICTORY_RELAY=0 and others never took).
+kept=()
+for kv in "${extra[@]}"; do k=${kv%%=*}; [ -n "${!k+x}" ] || kept+=("$kv"); done
+extra=("${kept[@]}")
 env "${extra[@]}" \
 VICTORY_KEYS="$keys" \
 VICTORY_PANEL="${VICTORY_PANEL:-1}" \
