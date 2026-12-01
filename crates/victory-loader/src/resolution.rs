@@ -472,12 +472,22 @@ pub unsafe fn apply_asked(base: usize, size: usize, host_ffx: bool) {
         }
     }
     if asked_legacy_ui() {
-        asked.push((&UI_POOL, UI_POOL_LEGACY.to_vec(), "0x5e00000".into()));
-        asked.push((&SETTINGS_CAVE, settings_cave_code(), "legacy UI 3840x2160".into()));
+        // All three or none: the jump into the cave without the cave written,
+        // or the bigger UI surfaces without the bigger pool, would break the
+        // title. So each site must hold its stock bytes first.
+        let stock = |site: &Site| {
+            site.at.checked_add(site.bytes.len()).is_some_and(|end| end <= size)
+                // SAFETY: inside the mapped image (checked just before).
+                && unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, site.bytes.len()) } == site.bytes
+        };
         // SAFETY: the caller's promise.
         match unsafe { settings_copy_site(base, size) } {
-            Some(site) => asked.push((site, settings_copy_code(), "jumps to the cave".into())),
-            None => tracing::warn!("resolution: the settings copy is not the stock one; legacy UI not applied"),
+            Some(site) if stock(&SETTINGS_CAVE) && stock(&UI_POOL) => {
+                asked.push((&UI_POOL, UI_POOL_LEGACY.to_vec(), "0x5e00000".into()));
+                asked.push((&SETTINGS_CAVE, settings_cave_code(), "legacy UI 3840x2160".into()));
+                asked.push((site, settings_copy_code(), "jumps to the cave".into()));
+            }
+            _ => tracing::warn!("resolution: the settings copy, its cave or the UI pool is not the stock one; legacy UI not applied"),
         }
         if asked_output().is_none_or(|size| size == (3840, 2160)) {
             asked.push((&POOL_CHECK, pool_check_code(), "legacy UI".into()));
