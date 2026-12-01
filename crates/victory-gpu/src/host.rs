@@ -241,9 +241,17 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
 /// in a new block is a page fault for them until the block is mapped. The
 /// device losses of the night of 2026-11-25 were that (run n08: the fault
 /// lay in a texture made in the same tenth of a second, in a new block).
+/// Under Wine the default is off: vkd3d-proton binds new memory when it is
+/// made (no later mapping by the system), so each wait is a round trip on a
+/// queue of ours for nothing (850,000 waits, 219 s in a 12-minute run on an
+/// RX 6800 XT; same save, RX 6900 XT: 6.7/3.9 fps with the waits, 12.6/12.3
+/// without). `VICTORY_WAIT_RESIDENT=1` turns it on there.
 fn wait_resident() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_WAIT_RESIDENT") {
+        Some(v) => v != "0",
+        None => !crate::shadow::on_wine(),
+    })
 }
 
 /// The flag memory is made with that [`resident`] waits for.
