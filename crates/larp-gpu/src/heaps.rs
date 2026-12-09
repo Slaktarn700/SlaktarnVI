@@ -43,18 +43,21 @@
 //! submission may use it.
 //!
 //! **The lock.** `POOLS` protects the table of heaps and their free pieces.
-//! The driver call that makes a heap is made with no lock held; the heap is
-//! installed under the lock afterwards, its number looked for again there
-//! ([`take`]). A heap is released after the lock is let go ([`put_back`]).
+//! Growth is serialized per kind. The driver call runs outside `POOLS`, so
+//! other threads can still take free pieces or give pieces back.
+//! A heap is released after the lock is let go ([`put_back`]).
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::ops::ControlFlow::{Break, Continue};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
+
+mod growth;
 
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).
@@ -115,6 +118,7 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
     Pool { heaps: Vec::new(), refused: false },
     Pool { heaps: Vec::new(), refused: false },
 ]);
+static GROWING: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
@@ -129,17 +133,16 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
 /// has room.
 ///
-/// `POOLS` protects the table only: the heap is made with no lock held, so
+/// `POOLS` protects the table only: the heap is made outside that lock, so
 /// that a creation (a driver call of 128 MiB) never holds up the buffers the
 /// host gives back ([`put_back`]) or another take that finds room. The made
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
-/// A heap is in `POOLS` only once installed, so nothing cuts from it or
-/// releases it before. Two takes short of room at once make a heap each; one
-/// that empties goes by the rule for empty heaps, as any other.
+/// Callers that missed together check again after the preceding grower has
+/// published its heap.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    {
+    let _growing = match growth::lock_to_grow(&GROWING[kind as usize], || {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let fullest = pool
@@ -160,12 +163,13 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
-            return Some((h.heap.clone(), i, at));
+            return Break(Some((h.heap.clone(), i, at)));
         }
-        if pool.refused {
-            return None;
-        }
-    }
+        if pool.refused { Break(None) } else { Continue(()) }
+    }) {
+        Break(piece) => return piece,
+        Continue(guard) => guard,
+    };
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
