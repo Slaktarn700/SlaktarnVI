@@ -40,7 +40,7 @@
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -145,24 +145,34 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    /// Bytes allowed for copies since these figures were sampled.
+    placed: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+impl Look {
+    fn may_place(&mut self, bytes: u64) -> bool {
+        let Some(f) = self.figures else { return true };
+        if f.used.saturating_add(self.placed).saturating_add(bytes) > f.budget / 10 * 8 {
+            return false;
+        }
+        self.placed += bytes;
+        true
+    }
+}
+
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none,
-/// or no host is made yet (the frame line's telemetry asks too, and must
-/// not make one).
-fn look() -> (Option<Figures>, u64) {
+/// (and after [`HELD`] where none begins). The guard keeps placement
+/// decisions and their charges with the figures they used.
+fn look() -> Option<MutexGuard<'static, Look>> {
     // Before the look is kept: a later caller with a host gets its own.
-    let Some(host) = crate::host::host_if_initialized() else {
-        return (None, 0);
-    };
+    let host = crate::host::host_if_initialized()?;
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return Some(l);
     }
     let asked = ASKED.load(Relaxed);
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
@@ -171,19 +181,19 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
+    l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    Some(l)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
-    look().0
+    look()?.figures
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -234,7 +244,7 @@ pub fn texture_drop_status() -> String {
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
+    let Some((f, at_look)) = look().and_then(|l| l.figures.map(|f| (f, l.heaps))) else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
     f.used + grown + bytes <= f.target()
 }
@@ -246,12 +256,7 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    look().is_none_or(|mut l| l.may_place(bytes))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -286,9 +291,6 @@ pub(crate) fn share_pool() -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
-
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -363,4 +365,38 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn concurrent_copies_share_the_room_in_one_sample() {
+        let sample = Mutex::new(Look {
+            frame: 1,
+            at: None,
+            heaps: 0,
+            placed: 0,
+            figures: Some(Figures { budget: 1000, system: 1000, used: 672 }),
+        });
+        let start = Barrier::new(8);
+        let allowed = std::thread::scope(|s| {
+            let worker = || {
+                start.wait();
+                sample.lock().unwrap().may_place(64)
+            };
+            let workers: Vec<_> = (0..8).map(|_| s.spawn(worker)).collect();
+            workers.into_iter().map(|w| usize::from(w.join().unwrap())).sum::<usize>()
+        });
+        assert_eq!(allowed, 2);
+        let mut sample = sample.into_inner().unwrap();
+        assert_eq!(sample.placed, 128);
+        assert!(!sample.may_place(u64::MAX));
+        assert_eq!(sample.placed, 128);
+        sample.figures = None;
+        assert!(sample.may_place(u64::MAX));
+        assert_eq!(sample.placed, 128);
+    }
 }
