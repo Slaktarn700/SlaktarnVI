@@ -293,8 +293,8 @@ playing, they left the lighting and textures wrong. High and Ultra are not offer
 
 **Known problems**
 
-- Frame generation leaves a ghost behind fast-moving things, such as the car while driving. A fix is being
-  looked at; frame generation can be turned off on the GRAPHICS page.
+- FSR 3.1 frame generation can leave a trail behind the car. On RX 9000 cards, see [Help](#help)
+  for the FSR 4 settings that cleared it on an RX 9070 XT.
 - Graphics quality changes wait for the next start, and High and Ultra are not offered (see
   [The settings menu](#the-settings-menu)).
 - In testing, the game froze once about half a minute after the frame generator was switched while playing.
@@ -313,7 +313,7 @@ playing, they left the lighting and textures wrong. High and Ultra are not offer
 | "not enough free memory" | Close other programs: about 12 GB of RAM must be free |
 | The first start waits at the menu | The pipelines are being built; the box in the middle shows how far |
 | Something looks wrong after an update | TOOLS, **Clear caches** |
-| A ghost behind the car | Frame generation; turn it off on the GRAPHICS page |
+| A ghost behind the car | On RX 9000, install GE-Proton 11-16 or newer and let Valhalla select Proton. On GRAPHICS, choose AMD FSR, enable FSR 4 and Frame generation, and select FSR 2x. With FSR 3.1, try turning Frame generation off. |
 | It ends without a word | Started from VS Code or another Electron program it can inherit a realtime limit of 0: start it from its own terminal or the menu |
 | The mouse is stuck | F2, F1 or Alt+Tab |
 
