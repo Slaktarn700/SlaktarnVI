@@ -451,7 +451,8 @@ FSR_QUALITY = [
 # Bink's logo video juddered, 2026-11-26.)
 # "No limit": larp's highest cap (240), above what the game reaches; no vsync holds it back (the
 # title's sync interval counts only at a cap of 0).
-FRAME_CAPS = [("30 fps", "30"), ("40 fps", "40"), ("60 fps", "60"), ("120 fps", "120"), ("No limit", "240")]
+FRAME_CAPS = [("Game default", "default"), ("30 fps", "30"), ("40 fps", "40"),
+              ("60 fps", "60"), ("120 fps", "120"), ("No limit", "240")]
 # Name, larp's generator (LARP_FRAME_GENERATOR) and count (LARP_FRAME_GENERATION): AMD FSR's
 # (one generated to each real frame), or larp's own MVFG (two or three); the cap above is the game's
 # own frames, the shown ones are that times the count.
@@ -869,7 +870,7 @@ def from_game(s: Settings) -> bool:
     g = ini_values(GAME_SETTINGS)
     if g.get("resolution") in RESOLUTIONS:
         s.resolution = g["resolution"]
-    cap = {v: k for k, v in FRAME_CAPS}.get(g.get("frame_rate", ""))
+    cap = {v: k for k, v in FRAME_CAPS}.get(g.get("frame_rate", "").lower())
     if cap:
         s.frame_cap = cap
     if g.get("upscaler") in ("fsr", "off"):
@@ -2485,6 +2486,10 @@ def selftest() -> int:
         b = apply_preset(Settings(), "Smooth")
         b.mouse_sens = 1.5
         assert not from_game(b) and b.preset == "Smooth", "as written: nothing changed"
+        set_ini_values(GAME_SETTINGS, {"frame_rate": "DEFAULT"})
+        assert from_game(b) and (b.frame_cap, b.preset) == ("Game default", "Custom")
+        to_game(b)
+        assert ini_values(GAME_SETTINGS)["frame_rate"] == "default"
         # The game's menu: a 30 fps cap, windowed (the menu takes the line out), FSR Balanced.
         set_ini_values(GAME_SETTINGS, {"frame_rate": "30", "upscaler_mode": "balanced"})
         MENU_FILE.write_text("".join(f"{k} = {v}\n" for k, v in ini_values(MENU_FILE).items() if k != "display_mode"))
