@@ -512,7 +512,9 @@ class Settings:
         try:
             data = json.loads(SETTINGS_FILE.read_text())
         except (OSError, ValueError):
-            return apply_preset(Settings(), recommended_preset(card_memory_gb(), card_name())[0])
+            s = apply_preset(Settings(), recommended_preset(card_memory_gb(), card_name())[0])
+            from_game(s)
+            return s
         known = {f.name for f in fields(Settings)}
         s = Settings(**{k: v for k, v in data.items() if k in known})
         # Choices that are no more (a frame cap that was taken out) are the usual ones again, and a
@@ -529,10 +531,12 @@ class Settings:
         from_game(s)
         return s
 
-    def save(self) -> None:
+    def save_launcher(self) -> None:
         SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
         SETTINGS_FILE.write_text(json.dumps(asdict(self), indent=2))
-        # And into the game's files, which its menu reads and changes (`to_game`).
+
+    def save(self) -> None:
+        self.save_launcher()
         to_game(self)
 
 
@@ -766,15 +770,41 @@ def ini_text(path: Path) -> str:
     return raw.decode("utf-8-sig", errors="replace")
 
 
-def ini_values(path: Path) -> dict[str, str]:
+# The picture settings read before launch, with the numbers accepted by settings::parse.
+PICTURE_MODES = {
+    "upscaler": {"off": 0, "dlss": 1, "fsr": 2, "dittosr": 3},
+    "frame_generator": {"dlss": 1, "fsr": 2, "mvfg": 3, "ditto": 4},
+    "frame_generation": {"off": 0, "2x": 1, "3x": 2, "4x": 3, "5x": 4, "6x": 5},
+    "resolution": {f"{w}x{h}": int(w) * 65536 + int(h) for w, h in (r.split("x") for r in RESOLUTIONS)},
+}
+RESOLUTION_ALIASES = {"4k": "3840x2160", "2160p": "3840x2160", "1440p": "2560x1440",
+                      "1080p": "1920x1080", "936p": "1664x936", "720p": "1280x720"}
+
+
+def ini_values(path: Path, *, resolve_modes: bool = False) -> dict[str, str]:
     """`key = value` lines of a settings file (comments and sections left out), the last line of a key."""
     out: dict[str, str] = {}
     for line in ini_text(path).splitlines():
         line = line.split(";")[0].split("#")[0].strip()
         if "=" in line and not line.startswith("["):
             k, v = line.split("=", 1)
-            if k.strip() and v.strip():
-                out[k.strip().lower()] = v.strip()
+            key, value = k.strip().lower(), v.strip()
+            if not key or not value:
+                continue
+            if resolve_modes and key in PICTURE_MODES:
+                choices = PICTURE_MODES[key]
+                value = value.lower()
+                if key == "resolution":
+                    value = RESOLUTION_ALIASES.get(value, value)
+                if value != "default" and value not in choices:
+                    try:
+                        number = float(value)
+                    except ValueError:
+                        number = math.nan
+                    # As in settings::load, an invalid duplicate leaves the previous valid pick in effect.
+                    value = next((word for word, n in choices.items() if abs(n - number) < 1e-4),
+                                 out.get(key, "default"))
+            out[key] = value
     return out
 
 
@@ -852,13 +882,42 @@ def keys_file_from_example(example: Path | None = None) -> bool:
     return True
 
 
-def to_game(s: Settings) -> None:
-    """The shared settings written into the game's files (`game_values`); the keys file made from the
-    example first, so the mouse values do not make a file of their own."""
-    for path, values, section in game_values(s):
-        if path == CONTROLS_INI:
+def to_game(s: Settings, previous: dict[Path, dict[str, str]] | None = None, *,
+            preset: bool = False, missing_only: bool = False) -> None:
+    """Write a shared edit, the named picture preset, or the defaults missing on Play."""
+    for path, all_values, section in game_values(s):
+        values = all_values
+        if preset and path == CONTROLS_INI:
+            continue
+        if preset and path == MENU_FILE:
+            values = {"display_mode": values["display_mode"], SYNCED: "1"}
+        if previous is not None:
+            changed = {k: v for k, v in values.items() if v != previous[path][k]}
+            if path == GAME_SETTINGS and s.frame_generation and changed.keys() & {"frame_generation", "frame_generator"}:
+                changed.update(frame_generation=values["frame_generation"], frame_generator=values["frame_generator"])
+            if path == MENU_FILE and changed:
+                changed[SYNCED] = "1"
+            values = changed
+        if missing_only:
+            saved = ini_values(path)
+            if path == MENU_FILE and SYNCED in saved:
+                continue  # F1 removes menu keys when the player chooses their defaults.
+            values = {k: v for k, v in values.items() if k not in saved}
+            if path == GAME_SETTINGS and ("frame_generation" in saved or "frame_generator" in saved):
+                values.pop("frame_generation", None)
+                values.pop("frame_generator", None)
+        elif path == MENU_FILE and values and (preset or previous is not None):
+            saved = ini_values(path)
+            if SYNCED not in saved:
+                # Install the mark only once the menu's other defaults are known.
+                values = {**{k: v for k, v in all_values.items() if k not in saved}, **values}
+        if path == CONTROLS_INI and (values or missing_only):
+            saved = ini_values(path)
+            if previous is not None and not (set(saved) - LAUNCHER_KEYS):
+                values = {**{k: v for k, v in all_values.items() if k not in saved}, **values}
             keys_file_from_example()
-        set_ini_values(path, values, section)
+        if values:
+            set_ini_values(path, values, section)
 
 
 def from_game(s: Settings) -> bool:
@@ -866,7 +925,7 @@ def from_game(s: Settings) -> bool:
     them; values the launcher does not offer are left as they are. Whether any changed: then a
     preset they no longer match is Custom."""
     was = asdict(s)
-    g = ini_values(GAME_SETTINGS)
+    g = ini_values(GAME_SETTINGS, resolve_modes=True)
     if g.get("resolution") in RESOLUTIONS:
         s.resolution = g["resolution"]
     cap = {v: k for k, v in FRAME_CAPS}.get(g.get("frame_rate", ""))
@@ -874,13 +933,19 @@ def from_game(s: Settings) -> bool:
         s.frame_cap = cap
     if g.get("upscaler") in ("fsr", "off"):
         s.upscaler = "fsr" if g["upscaler"] == "fsr" else "game"
+    elif g.get("upscaler") == "default" and fsr_there() and amd_card_ids() is not None:
+        s.upscaler = "fsr"
     mode = {v: k for k, v in FSR_MODES.items()}.get(g.get("upscaler_mode", ""))
     if mode:
         s.fsr_quality = mode
-    if g.get("frame_generation") == "off":
-        s.frame_generation = False
-    elif kind := next((k for k in FG_KINDS if (k[1], k[2]) == (g.get("frame_generator"), g.get("frame_generation"))), None):
-        s.frame_generation, s.fg_kind = True, kind[0]
+    if "frame_generation" in g or "frame_generator" in g:
+        count = g.get("frame_generation", "default")
+        s.frame_generation = count not in ("off", "default")
+        generator = g.get("frame_generator", "default")
+        if generator == "default" and count == "2x" and fsr_there() and amd_card_ids() is not None:
+            generator = "fsr"
+        if kind := next((k for k in FG_KINDS if (k[1], k[2]) == (generator, count)), None):
+            s.fg_kind = kind[0]
     m = ini_values(MENU_FILE)
     if SYNCED in m:
         # The menu takes a setting's line out at its default: windowed, both inputs, automatic icons.
@@ -904,7 +969,7 @@ def from_game(s: Settings) -> bool:
     return changed
 
 
-def launch_env(s: Settings) -> dict[str, str]:
+def launch_env(s: Settings, game: dict[str, str] | None = None) -> dict[str, str]:
     """The settings as run.sh's environment (larp's own LARP_* switches)."""
     env: dict[str, str] = {
         "LOG": str(LOG_FILE),
@@ -934,7 +999,7 @@ def launch_env(s: Settings) -> dict[str, str]:
             # that Proton, in a folder of its own (one folder switched between two Protons is set up
             # again each time), and larp.exe told it runs on Windows 11 (proton-run.sh).
             ge = None if os.environ.get("PROTON") else ml_fg_proton()
-            if ge and ml_frame_generation(s):
+            if ge and ml_frame_generation(s, game=game):
                 env["PROTON"] = str(ge)
                 env["PREFIX"] = str(STORE / "prefix-ge")
                 env["LARP_WINE_WIN11"] = "1"
@@ -1050,11 +1115,17 @@ def ml_fg_proton(roots: list[Path] | None = None) -> Path | None:
     return max(found, key=lambda p: found[p]) if found else None
 
 
-def ml_frame_generation(s: "Settings", card_has_it: bool | None = None) -> bool:
+def ml_frame_generation(s: "Settings", card_has_it: bool | None = None, game: dict[str, str] | None = None) -> bool:
     """Whether this start asks for FSR 4's frame generation: AMD FSR as the upscaler with FSR 4 on, FSR's
     frame generation, and an RX 9000 card (FSR 4's frame generation runs on those only)."""
-    kind = next((k for k in FG_KINDS if k[0] == s.fg_kind), FG_KINDS[0])
-    if not (s.upscaler == "fsr" and s.fsr4 and s.frame_generation and kind[1] == "fsr"):
+    values = game_values(s)[0][1]
+    if game is not None:
+        if "frame_generation" in game or "frame_generator" in game:
+            values.update(frame_generation="default", frame_generator="default")
+        values.update(game)
+    if not (s.fsr4 and values["upscaler"] in ("fsr", "default")
+            and values["frame_generator"] in ("fsr", "default")
+            and values["frame_generation"] in ("2x", "3x", "4x", "5x", "6x")):
         return False
     return can_fsr4() if card_has_it is None else card_has_it
 
@@ -1915,6 +1986,7 @@ def run_window() -> int:
         def changed(self, *_: object) -> None:
             if self.loading:
                 return
+            previous = {path: values for path, values, _ in game_values(self.s)}
             self.read_settings()
             if self.s.preset != "Custom" and any(
                 getattr(self.s, k) != v for k, v in preset_values(self.s.preset).items()
@@ -1923,13 +1995,16 @@ def run_window() -> int:
                 for b in self.preset_buttons.buttons():
                     b.setChecked(b.property("preset") == "Custom")
             self.refresh()
-            self.s.save()
+            self.s.save_launcher()
+            to_game(self.s, previous)
             self.tick()
 
         def choose_preset(self, name: str) -> None:
             apply_preset(self.s, name)
             self.show_settings()
-            self.s.save()
+            self.s.save_launcher()
+            if name in PRESETS:
+                to_game(self.s, preset=True)
             self.tick()
 
         # Play, stop and the status.
@@ -1947,14 +2022,15 @@ def run_window() -> int:
                 QMessageBox.warning(self, "Valhalla", "The game cannot start yet.\n\n" + "\n".join(missing))
                 return
             self.read_settings()
-            self.s.save()
-            # (larp makes its own pipelines at the menu, the first time: no preparation here.)
+            from_game(self.s)
+            requested = self.s.resolution
+            self.show_settings()
+            if self.s.resolution != requested and ini_values(GAME_SETTINGS, resolve_modes=True).get("resolution") == requested:
+                set_ini_values(GAME_SETTINGS, {"resolution": self.s.resolution}, "picture")
+            to_game(self.s, missing_only=True)
+            self.s.save_launcher()
             env = dict(os.environ)
-            # The shared settings into the game's files first: what it starts with (a resolution this
-            # monitor cannot show made one it can).
-            self.s.resolution = fitted_resolution(self.s.resolution, self.monitor)
-            to_game(self.s)
-            own = launch_env(self.s)
+            own = launch_env(self.s, ini_values(GAME_SETTINGS, resolve_modes=True))
             env.update(own)
             if not self.s.hw_log:
                 env["NO_HW_LOG"] = "1"
@@ -1985,7 +2061,7 @@ def run_window() -> int:
             log(f"the game ended after {secs} s, code {code}" + (" (stopped here)" if self.stopping else ""))
             # What was changed in the game's own menu shows here too, and is the next game's.
             if from_game(self.s):
-                self.s.save()
+                self.s.save_launcher()
                 self.show_settings()
                 self.refresh()
                 log("  settings changed in the game's menu: shown here")
@@ -2157,7 +2233,7 @@ def run_window() -> int:
                 if not ok:
                     return False
             self.s.game_dir = chosen
-            self.s.save()
+            self.s.save_launcher()
             self.game_label.setText(chosen)
             self.backdrop.load_art(self.s.game_path())
             self.refresh()
@@ -2341,7 +2417,7 @@ def run_window() -> int:
 
         def mute_music(self) -> None:
             self.s.music_muted = not self.s.music_muted
-            self.s.save()
+            self.s.save_launcher()
             self.update_music()
 
         def choose_music(self) -> None:
@@ -2353,7 +2429,7 @@ def run_window() -> int:
                 return
             self.s.music_file = chosen
             self.s.music_muted = False
-            self.s.save()
+            self.s.save_launcher()
             self.refresh()
             self.update_music()
 
@@ -2361,7 +2437,7 @@ def run_window() -> int:
             """Back to the built-in track."""
             self.s.music_file = ""
             self.s.music_muted = False
-            self.s.save()
+            self.s.save_launcher()
             self.refresh()
             self.update_music()
 
@@ -2379,7 +2455,7 @@ def run_window() -> int:
                 QMessageBox.warning(self, "Valhalla", f"That folder cannot be used: {fault}.")
                 return
             self.s.game_dir = chosen
-            self.s.save()
+            self.s.save_launcher()
             self.game_label.setText(chosen)
             self.backdrop.load_art(self.s.game_path())
             self.refresh()
@@ -2494,6 +2570,55 @@ def selftest() -> int:
         # A value the launcher does not offer (the game's ultra quality) leaves the launcher's.
         set_ini_values(GAME_SETTINGS, {"upscaler_mode": "ultra quality"})
         assert not from_game(c) and c.fsr_quality == "Balanced"
+        previous = {path: values for path, values, _ in game_values(c)}
+        set_ini_values(GAME_SETTINGS, {"resolution": "3440x1440"})
+        c.frame_cap = "40 fps"
+        to_game(c, previous)
+        game = ini_values(GAME_SETTINGS)
+        assert (game["frame_rate"], game["resolution"]) == ("40", "3440x1440")
+        to_game(c, missing_only=True)
+        assert ini_values(GAME_SETTINGS)["upscaler_mode"] == "ultra quality"
+        assert "display_mode" not in ini_values(MENU_FILE)
+        set_ini_values(GAME_SETTINGS, {"frame_generation": "off", "frame_generator": "mvfg"})
+        from_game(c)
+        previous = {path: values for path, values, _ in game_values(c)}
+        c.frame_generation, c.fg_kind = True, "FSR 2x"
+        to_game(c, previous)
+        assert (ini_values(GAME_SETTINGS)["frame_generation"], ini_values(GAME_SETTINGS)["frame_generator"]) == ("2x", "fsr")
+        controls = CONTROLS_INI.read_bytes()
+        set_ini_values(MENU_FILE, {"prompts": "ps"})
+        to_game(apply_preset(c, "Smooth"), preset=True)
+        assert CONTROLS_INI.read_bytes() == controls and ini_values(MENU_FILE)["prompts"] == "ps"
+        MENU_FILE.write_text("controls = pad\n")
+        previous = {path: values for path, values, _ in game_values(c)}
+        c.button_icons = "Keyboard keys"
+        to_game(c, previous)
+        menu = ini_values(MENU_FILE)
+        assert (menu["display_mode"], menu["controls"], menu["prompts"]) == ("borderless", "pad", "keys")
+        GAME_SETTINGS.write_text("frame_generation = 3x\n")
+        to_game(c, missing_only=True)
+        assert "frame_generator" not in ini_values(GAME_SETTINGS)
+        set_ini_values(GAME_SETTINGS, {"frame_generation": "default", "frame_generator": "default"})
+        from_game(c)
+        assert not c.frame_generation and not ml_frame_generation(c, True, ini_values(GAME_SETTINGS))
+        GAME_SETTINGS.write_text("upscaler = default\nframe_generation = 1.0\nframe_generation = typo\n")
+        from_game(c)
+        assert c.frame_generation and ml_frame_generation(c, True, ini_values(GAME_SETTINGS, resolve_modes=True))
+        from unittest.mock import patch
+        with patch.dict(globals(), {"fsr_there": lambda: True, "amd_card_ids": lambda: (0x7550, 0)}):
+            for setting in ("", "frame_generator = default\n"):
+                GAME_SETTINGS.write_text("frame_generation = 2x\n" + setting)
+                c.fg_kind = "MVFG 3x"
+                from_game(c)
+                assert c.fg_kind == "FSR 2x"
+        CONTROLS_INI.unlink()
+        c.mouse_invert_y = True
+        previous = {path: values for path, values, _ in game_values(c)}
+        c.mouse_sens = 2.5
+        to_game(c, previous)
+        assert ini_values(CONTROLS_INI)["invert_y"] == "1"
+        GAME_SETTINGS.write_text("resolution = 1440P\nresolution = typo\n")
+        assert ini_values(GAME_SETTINGS, resolve_modes=True)["resolution"] == "2560x1440"
     # The keys file: made from the example on a first start, not from the mouse values alone; an
     # earlier launcher's file of the mouse values alone made whole, its values kept; a player's own kept.
     with tempfile.TemporaryDirectory() as d:
@@ -2657,7 +2782,7 @@ if __name__ == "__main__":
         sys.exit(selftest())
     if "--dry-run" in sys.argv:
         settings = Settings.load()
-        for k, v in sorted(launch_env(settings).items()):
+        for k, v in sorted(launch_env(settings, ini_values(GAME_SETTINGS, resolve_modes=True)).items()):
             print(f"{k}={v}")
         print(f"bash {BASE / 'run.sh'}")
         sys.exit(0)

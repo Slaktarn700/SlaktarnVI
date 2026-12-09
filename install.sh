@@ -220,7 +220,7 @@ if v.game_exe(folder) is None:
     sys.exit(1)
 s = v.Settings.load()
 s.game_dir = str(folder)
-s.save()
+s.save_launcher()
 PY
         note "the game: $GAME (kept for the launcher)"
     elif [[ -n "$saved" ]]; then
