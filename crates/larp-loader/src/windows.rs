@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::ffi::{CString, c_void};
+use std::io::{ErrorKind, Read};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -183,13 +184,46 @@ impl ImportResolver for WithTitleDlls<'_> {
 }
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
-    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
+    if std::fs::File::open(path).is_ok_and(|file| same_image(file, bytes)) {
         return Ok(());
     }
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
     Ok(())
+}
+
+/// Compare the cached image without allocating another executable-sized buffer.
+fn same_image(mut file: impl Read, bytes: &[u8]) -> bool {
+    const CHUNK: usize = 64 * 1024;
+    let mut buffer = vec![0; bytes.len().min(CHUNK)];
+    for chunk in bytes.chunks(CHUNK) {
+        let read = &mut buffer[..chunk.len()];
+        if file.read_exact(read).is_err() || read != chunk {
+            return false;
+        }
+    }
+    matches!(file.read_exact(&mut [0]), Err(e) if e.kind() == ErrorKind::UnexpectedEof)
+}
+
+#[cfg(test)]
+mod image_cache_tests {
+    use super::same_image;
+
+    #[test]
+    fn cached_images_must_match_including_their_last_byte_and_length() {
+        let expected = vec![0x5a; 131_073];
+        assert!(same_image(&expected[..], &expected));
+        assert!(same_image(&[][..], &[]));
+        assert!(!same_image(&expected[..131_072], &expected));
+        assert!(!same_image(&expected[..], &expected[..131_072]));
+        let mut other = expected.clone();
+        for index in [0, 65_536, expected.len() - 1] {
+            other[index] ^= 1;
+            assert!(!same_image(&other[..], &expected));
+            other[index] ^= 1;
+        }
+    }
 }
 
 impl LoadedImage {
