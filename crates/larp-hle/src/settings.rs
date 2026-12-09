@@ -735,12 +735,12 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 /// that fix it first (`LARP_NATIVE_OUTPUT`, `LARP_NATIVE_SIZE`, `LARP_RESOLUTION`), else the
 /// settings file's `resolution`. Read before the settings are loaded.
 pub fn ultrawide_chosen(settings: &Path) -> bool {
-    let given = ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", "LARP_RESOLUTION"]
-        .iter()
-        .find_map(|var| std::env::var(var).ok().filter(|v| !v.trim().is_empty()));
-    let text = given.or_else(|| {
-        let file = file::File::parse(&std::fs::read_to_string(settings).ok()?);
-        file.entries().find(|e| e.key == "resolution").map(|e| e.value.to_owned())
+    let Some(def) = SETTINGS.iter().find(|s| s.key == "resolution") else { return false };
+    let text = env(def).map(|(text, _)| text).or_else(|| {
+        let text = read_text(settings).ok()?;
+        let file = file::File::parse(&text);
+        let pick = file.entries().filter(|e| e.key == def.key).filter_map(|e| parse(def, e.value)).last()??;
+        Some(def.choices[pick].text.to_owned())
     });
     text.is_some_and(|t| is_ultrawide(&t))
 }
@@ -758,14 +758,20 @@ fn the_ultrawide_resolutions_are_known_by_their_text() {
     let dir = std::env::temp_dir().join(format!("larp-uw-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("a folder");
     let path = dir.join("settings.ini");
-    std::fs::write(&path, "[picture]\nresolution = 3440x1440\n").expect("written");
+    std::fs::write(&path, "[picture]\nresolution = 2560x1440\nresolution = 3440x1440\n").expect("written");
     let wide = ultrawide_chosen(&path);
-    std::fs::write(&path, "[picture]\nresolution = 2560x1440\n").expect("written");
+    std::fs::write(&path, "resolution = 3440x1440\nresolution = typo\n").expect("written");
+    let invalid_after_wide = ultrawide_chosen(&path);
+    std::fs::write(&path, "resolution = 3440x1440\nresolution = default\n").expect("written");
+    let reset = ultrawide_chosen(&path);
+    std::fs::write(&path, "[picture]\nresolution = 3440x1440\nresolution = 2560x1440\n").expect("written");
     let normal = ultrawide_chosen(&path);
     let _ = std::fs::remove_dir_all(&dir);
-    // (Unless the test's environment fixes a resolution of its own.)
-    if std::env::var_os("LARP_RESOLUTION").is_none() && std::env::var_os("LARP_NATIVE_OUTPUT").is_none() {
-        assert!(wide && !normal);
+    let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+    if let Some((text, _)) = env(def) {
+        assert_eq!([wide, invalid_after_wide, normal, reset], [is_ultrawide(&text); 4]);
+    } else {
+        assert!(wide && invalid_after_wide && !normal && !reset);
     }
 }
 

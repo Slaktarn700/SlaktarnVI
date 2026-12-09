@@ -787,7 +787,8 @@ def set_ini_values(path: Path, values: dict[str, str], section: str | None = Non
         return False
     lines = text.splitlines()
     left = dict(values)
-    for i, line in enumerate(lines):
+    for i in reversed(range(len(lines))):
+        line = lines[i]
         key = line.split(";")[0].split("#")[0].split("=", 1)[0].strip().lower()
         if "=" in line.split(";")[0].split("#")[0] and key in left:
             lines[i] = f"{key} = {left.pop(key)}"
@@ -2463,6 +2464,9 @@ def selftest() -> int:
     real = (GAME_SETTINGS, MENU_FILE, CONTROLS_INI)
     with tempfile.TemporaryDirectory() as d:
         GAME_SETTINGS, MENU_FILE, CONTROLS_INI = Path(d) / "settings.ini", Path(d) / "menu_style.ini", Path(d) / "controls.ini"
+        GAME_SETTINGS.write_text("[picture]\nframe_rate = 60\nframe_rate = 30\n")
+        assert set_ini_values(GAME_SETTINGS, {"frame_rate": "40"})
+        assert GAME_SETTINGS.read_text() == "[picture]\nframe_rate = 60\nframe_rate = 40\n"
         GAME_SETTINGS.write_text("; the game's file\n[picture]\nresolution = default\nframe_rate = default ; cap\n[untested]\ntexture_quality = low\n")
         CONTROLS_INI.write_text("move_up = W\nsensitivity = 1\n")
         a = apply_preset(Settings(), "Smooth")
