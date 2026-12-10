@@ -44,7 +44,8 @@ pub enum ShaderError {
 /// rules by hash (`emit/by_hash/*.rs` and `emit/sites/table.rs`, the
 /// tables read by the code of `emit::by_hash` and `emit::sites`): each
 /// translation is kept by what of them applies to its program instead
-/// ([`emit::rules_for`]).
+/// ([`emit::rules_for`]). Nor the modules their parent declares only for
+/// tests (`#[cfg(test)] mod`), which the translator never compiles.
 pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
@@ -54,7 +55,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/pairs.rs"),
-        include_str!("emit/buffer_tests.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
