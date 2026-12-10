@@ -500,6 +500,12 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     }
     if !ready {
         not_used("neither DLSS, FSR nor DittoSR is there");
+        // #4191: frame generation goes by the layer's upscaler, and the menu
+        // still takes it; explain where to get the missing runtime.
+        println!("dlss           no frame generation in this run either: it goes by the layer's upscaler");
+        if let Some(hint) = std::env::current_exe().ok().as_deref().and_then(Path::parent).and_then(runtimes_hint) {
+            println!("dlss           {hint}");
+        }
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not
@@ -519,6 +525,29 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What to say where neither the `fsr` nor the `dlss` folder is in
+/// `exe_dir` (larp.exe's) and no configured runtime could load.
+fn runtimes_hint(exe_dir: &Path) -> Option<&'static str> {
+    (!exe_dir.join("fsr").is_dir() && !exe_dir.join("dlss").is_dir()).then_some(
+        "SlaktarnVI: use the AppImage or run linux/setup-dlls.sh to install FidelityFX; see the runtime errors above if it is already installed",
+    )
+}
+
+#[cfg(test)]
+mod runtimes_hint_tests {
+    /// #4191: the UPDATE package alone has no `fsr` folder.
+    #[test]
+    fn the_hint_is_given_only_where_both_folders_are_missing() {
+        let dir = std::env::temp_dir().join(format!("larp-runtimes-hint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(super::runtimes_hint(&dir).is_some());
+        std::fs::create_dir_all(dir.join("fsr")).unwrap();
+        assert!(super::runtimes_hint(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps.
