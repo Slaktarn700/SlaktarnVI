@@ -81,7 +81,7 @@ EOF
 # SlaktarnVI: the launcher, the scripts, the program, its shaders and the DLLs.
 cp -r "$root/linux/launcher" "$app/app/linux/launcher"
 rm -rf "$app/app/linux/launcher/__pycache__" "$app/app/linux/launcher/test_valhalla.py"
-for f in run.sh proton-run.sh hw-log.py valhalla.sh; do cp "$root/linux/$f" "$app/app/linux/$f"; done
+for f in run.sh proton-run.sh proton-compat.sh hw-log.py valhalla.sh; do cp "$root/linux/$f" "$app/app/linux/$f"; done
 cp -r "$root/linux/keep/fidelityfx" "$app/app/linux/keep/fidelityfx"
 cp "$release/larp.exe" "$release/d3dcompiler_47.dll" "$release/dxil.dll" "$app/app/target/x86_64-pc-windows-msvc/release/"
 cp -r "$root/target/shader-replace" "$app/app/target/shader-replace"

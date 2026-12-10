@@ -74,12 +74,15 @@ fi
     fail "Proton's folder is not complete (no system.reg or d3d12core.dll in it): move it away and start again: $PREFIX (what Proton said: first-start.log in it)"
 
 export WINEPREFIX="$PREFIX/pfx"
-# FSR 4's frame generation (the launcher sets LARP_WINE_WIN11=1 for it): AMD runs it only where the
-# program is told it runs on Windows 11. Wine's version for larp.exe alone, in this folder, once; the
-# rest of the folder keeps its own.
-if [[ "${LARP_WINE_WIN11:-0}" == 1 ]]; then
-    exe_name="$(basename "${VICTORY_EXE:-larp.exe}")"
-    if ! grep -A3 -F "[Software\\\\Wine\\\\AppDefaults\\\\$exe_name]" "$WINEPREFIX/user.reg" 2>/dev/null | grep -q '"Version"="win11"'; then
+# FidelityFX frame generation needs Windows 11. Change only the runtime's
+# AppDefaults entry, not the whole prefix, and only on a game launch.
+source "$HERE/proton-compat.sh"
+if [[ "${1:-}" == run && -n "${VICTORY_EXE:-}" ]]; then
+    printf 'larp-linux: Proton: %s\n' "$PROTON"
+fi
+if [[ "${1:-}" == run && -n "${VICTORY_EXE:-}" ]] && larp_wants_win11 "$HERE/keep/fidelityfx"; then
+    exe_name="$(basename "$VICTORY_EXE")"
+    if ! larp_has_win11_appdefault "$WINEPREFIX/user.reg" "$exe_name"; then
         WINEDEBUG=-all timeout 120 "$PROTON/files/bin/wine" reg add "HKCU\\Software\\Wine\\AppDefaults\\$exe_name" \
             /v Version /t REG_SZ /d win11 /f >/dev/null 2>&1 || echo "larp-linux: could not tell Wine that $exe_name runs on Windows 11 (FSR 4's frame generation then falls back)" >&2
         WINEDEBUG=-all timeout 60 "$PROTON/files/bin/wineserver" -w 2>/dev/null || true
