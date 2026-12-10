@@ -70,4 +70,14 @@ if command -v systemd-run >/dev/null && systemctl --user is-active -q default.ta
 fi
 # The card and processor, once a second, beside the log.
 [ "${NO_HW_LOG:-0}" = 1 ] || python3 -I "$HERE/hw-log.py" "${LOG%.log}-hw.tsv" 300 >/dev/null 2>&1 &
-"${run[@]}" 2>&1 | sed -u 's/\x1b\[[0-9;]*m//g' | tee -a "$LOG"
+rc=0
+"${run[@]}" 2>&1 | sed -u 's/\x1b\[[0-9;]*m//g' | tee -a "$LOG" || rc=$?
+
+source "$HERE/proton-compat.sh"
+if larp_log_no_first_frame "$LOG"; then
+    {
+        echo 'larp-linux: the runtime stalled before the first frame; see the Proton path above.'
+        echo 'If this happened on Proton Experimental, try GE-Proton 11-16 or newer (set PROTON to its folder).'
+    } | tee -a "$LOG" >&2 || true
+fi
+exit "$rc"

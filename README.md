@@ -190,6 +190,17 @@ playing, they left the lighting and textures wrong. High and Ultra are not offer
 
 ## What is new
 
+**LarpCity v1.3.0 runtime update**
+
+- Shader caches now track the translator code used by each shader. The first launch after upgrading from
+  1.2.x needs to translate shaders again; keep your existing cache. Later translator changes can invalidate
+  only the affected shaders.
+- Includes upstream archive-loading and submit-path improvements, draw and descriptor fixes, Classic PC
+  aircraft throttle on W/S, and clearer build, GPU and frame-generation diagnostics.
+- The Linux launcher reports Windows 11 to `larp.exe` when the bundled FidelityFX frame-generation runtime
+  is present. `LARP_WIN11=0` skips the registry write; it does not revert an existing setting.
+- Slaktarn's launcher, AppImage, settings, and save locations are unchanged.
+
 **2026-12-08.4**
 
 - The stats box is off until you turn it on (in the launcher, or F3, F4 and F5 in the game); presets no longer
@@ -357,7 +368,8 @@ owner's review.
 GPL-3.0-or-later ([LICENSE](LICENSE)).
 
 - **Runtime:** [larp](https://github.com/larpcity/larp) by gamingwithhomie and its contributors (its
-  Linux test release v1.2.6-linux-rc.2), on the original larp by CNF; its README is in [docs/README-larp.md](docs/README-larp.md).
+  [Linux v1.3.0 source](https://github.com/larpcity/larp/commit/9583b790ebb20a7156f4e5c223cc51347438efcb)),
+  on the original larp by CNF; its README is in [docs/README-larp.md](docs/README-larp.md).
   The car-flip freeze fix is its pull request 553 by dot-mike.
 - **Contributors to SlaktarnVI:** [lyricalfrog3](https://github.com/lyricalfrog3): FSR 4 on every card (pull
   request 61), and the RX 6700 XT measurements behind the 12 GB stream budget (issue 12).
