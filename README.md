@@ -190,13 +190,16 @@ playing, they left the lighting and textures wrong. High and Ultra are not offer
 
 ## What is new
 
-**LarpCity v1.3.0 runtime update**
+**LarpCity v1.3.1 runtime update**
 
-- Shader caches now track the translator code used by each shader. The first launch after upgrading from
-  1.2.x needs to translate shaders again; keep your existing cache. Later translator changes can invalidate
-  only the affected shaders.
-- Includes upstream archive-loading and submit-path improvements, draw and descriptor fixes, Classic PC
-  aircraft throttle on W/S, and clearer build, GPU and frame-generation diagnostics.
+- Shader caches now track the translator code used by each shader. The first launch after upgrading needs to
+  translate shaders again (the v1.3.1 translator fixes change the output); keep your existing cache. Later
+  translator changes can invalidate only the affected shaders.
+- Fixes black and flickering objects on NVIDIA (#2811), blocky tiled sun shadows on 32-lane hosts, and the
+  FPS collapse on cards under 10 GB (residency fix, on by default). Includes the v1.3.0 archive-loading and
+  submit-path improvements, draw and descriptor fixes, Classic PC aircraft throttle on W/S, recommended
+  settings for your PC (asked once, in the F10 menu), keyboard-driving changes that apply at once, and an
+  experimental weather fix (F10 → Weather fix, off by default).
 - The Linux launcher reports Windows 11 to `larp.exe` when the bundled FidelityFX frame-generation runtime
   is present. `LARP_WIN11=0` skips the registry write; it does not revert an existing setting.
 - Slaktarn's launcher, AppImage, settings, and save locations are unchanged.
@@ -368,7 +371,7 @@ owner's review.
 GPL-3.0-or-later ([LICENSE](LICENSE)).
 
 - **Runtime:** [larp](https://github.com/larpcity/larp) by gamingwithhomie and its contributors (its
-  [Linux v1.3.0 source](https://github.com/larpcity/larp/commit/9583b790ebb20a7156f4e5c223cc51347438efcb)),
+  [Linux v1.3.1 source](https://github.com/larpcity/larp/commit/616b4395f154fcd0c8fc456225a0d1020d921add)),
   on the original larp by CNF; its README is in [docs/README-larp.md](docs/README-larp.md).
   The car-flip freeze fix is its pull request 553 by dot-mike.
 - **Contributors to SlaktarnVI:** [lyricalfrog3](https://github.com/lyricalfrog3): FSR 4 on every card (pull

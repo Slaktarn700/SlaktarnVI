@@ -165,6 +165,9 @@ pub(super) enum Item {
     Export,
     /// Reads such a file, chosen in a dialog, and applies it.
     Import,
+    /// The recommended settings for this PC, reviewed before anything changes
+    /// (`super::recommend`).
+    Recommend,
     /// Starts the game again (two presses).
     Restart,
     /// Keyboard driving (takes effect after a restart).
@@ -284,8 +287,13 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.output", &["+display_mode", "resolution", "frame_rate", "sync_interval", "+stretch"]),
             ("look.section.image", &["gamma", "exposure"]),
+            // (LarpCity's HDR rows are left out like the other Windows display ones: Proton's
+            // D3D12 has no HDR output to give them.)
+            ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
+            ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.upscaler", &["upscaler", "upscaler_mode", "upscaler_sharpening", "scaling_mode"]),
             ("look.section.generation", &["frame_generation", "frame_generator"]),
+            ("look.section.weather", &["weather_fix"]),
         ],
     ),
     (
@@ -310,7 +318,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.console", &["*console"]),
             ("look.section.memory", &["+stream_budget", "+card_budget"]),
-            ("look.section.files", &["*export", "*import", "*restart"]),
+            ("look.section.files", &["*export", "*import", "*recommend", "*restart"]),
         ],
     ),
 ];
@@ -547,6 +555,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*heap" {
                                 return Some(Item::Heap);
                             }
+                            if k == "*recommend" {
+                                return Some(Item::Recommend);
+                            }
                             if k == "*restart" {
                                 return Some(Item::Restart);
                             }
@@ -666,7 +677,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
         Item::Preset => set_preset(s, to),
-        Item::Restart | Item::Export | Item::Import => {}
+        Item::Restart | Item::Export | Item::Import | Item::Recommend => {}
     }
 }
 
@@ -758,6 +769,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(Item::Import) => {
                 if act & CONFIRM != 0 {
                     s.menu.note = Some(super::share::start_import(s));
+                }
+            }
+            Some(Item::Recommend) => {
+                if act & CONFIRM != 0 {
+                    super::recommend::open(s, false);
                 }
             }
             Some(Item::Restart) => {
@@ -1015,6 +1031,14 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Recommend => Line::Row {
+                    label: t("recommend.row.label").to_owned(),
+                    value: t("recommend.row.value").to_owned(),
+                    values: vec![t("recommend.row.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::Restart => Line::Row {
                     label: t("look.restart.label").to_owned(),
                     value: t("look.restart.value").to_owned(),
@@ -1033,15 +1057,14 @@ fn view(s: &State) -> View {
                 },
                 Item::KeyboardDriving => {
                     let on = mouse::keyboard_driving_wanted();
-                    let pending = on != crate::vehicle::keyboard_driving();
-                    pending_any |= pending;
+                    // (Never pending a restart: it applies at once, or this build does not have it.)
                     Line::Row {
                         label: t("controls.keyboard_driving.label").to_owned(),
                         value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
                         values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
                         control: Control::Switch(on),
                         dim: false,
-                        pending,
+                        pending: false,
                     }
                 }
                 Item::Text => Line::Row {
@@ -1157,6 +1180,12 @@ fn view(s: &State) -> View {
             Vec::new(),
             vec![t("look.share.effect").to_owned()],
         ),
+        Some(Item::Recommend) => (
+            t("recommend.row.label").to_owned(),
+            t("recommend.row.about").to_owned(),
+            Vec::new(),
+            Vec::new(),
+        ),
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
@@ -1216,8 +1245,12 @@ fn view(s: &State) -> View {
                     | "ds_trigger_strength"
                     | "ds_lightbar"
                     | "haptics_gain"
+                    | "sensitivity"
+                    | "invert_y"
+                    | "wheel_invert"
             ) || o.key.starts_with("panel_")
                 || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
+                || (o.key == "vehicle_auto_center" && crate::vehicle::auto_center_hook_active())
             {
                 vec![format!("\t{}", t("menu.effect.now"))]
             } else {
@@ -2752,6 +2785,38 @@ mod tests {
     }
 
     #[test]
+    fn the_display_tab_has_the_screen_effect_and_fov_rows_and_each_is_an_option() {
+        let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
+        let section = |title: &str| display.1.iter().find(|(t, _)| *t == title).map(|(_, keys)| *keys);
+        assert_eq!(section("look.section.effects"), Some(&["vignette", "film_grain", "lens_flares"][..]));
+        assert_eq!(
+            section("look.section.fov"),
+            Some(&["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"][..])
+        );
+        // (HDR is Windows only: SlaktarnVI's menu has no row for it.)
+        assert!(section("look.section.hdr").is_none());
+        for key in ["vignette", "film_grain", "lens_flares", "fov_third_on_foot", "fov_first_vehicle", "motion_blur"] {
+            assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
+            assert!(
+                LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).any(|(_, keys)| keys.contains(&key)),
+                "{key} has no row"
+            );
+        }
+    }
+
+    #[test]
+    fn the_display_tab_has_the_weather_fix_row_and_it_is_an_option() {
+        let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
+        let section = display.1.iter().find(|(title, _)| *title == "look.section.weather").map(|(_, keys)| *keys);
+        assert_eq!(section, Some(&["weather_fix"][..]));
+        assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == "weather_fix"), "weather_fix is no option");
+        // Its strings are in the catalog (every locale has every English key: `larp_core::i18n`).
+        for key in ["look.section.weather", "setting.weather_fix.label", "setting.weather_fix.about"] {
+            assert_ne!(larp_core::i18n::text(key), key, "{key} has no text");
+        }
+    }
+
+    #[test]
     fn controls_tab_includes_keyboard_driving_toggle() {
         let controls = LAYOUT
             .iter()
@@ -2765,21 +2830,25 @@ mod tests {
         );
     }
 
-    fn sample(ask_reset: bool) -> View {
-        let row = |label: &str, control| Line::Row {
+    fn row(label: &str, control: Control) -> Line {
+        Line::Row {
             label: label.into(),
             value: "b".into(),
             values: vec!["a".into(), "b".into()],
             control,
             dim: false,
             pending: true,
-        };
+        }
+    }
+
+    fn sample(ask_reset: bool) -> View {
+        let lines = vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))];
         View {
             chinese: false,
             title: "LARP SETTINGS".into(),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
-            lines: vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))],
+            lines,
             picked: 1,
             help_title: "T".into(),
             help_text: "some help text that wraps".into(),
