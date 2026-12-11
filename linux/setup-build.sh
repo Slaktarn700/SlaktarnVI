@@ -56,7 +56,10 @@ fi
 export DXC="$DXC_DIR/bin/dxc" LD_LIBRARY_PATH="$DXC_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 "$DXC" --version >/dev/null 2>&1 || fail "DXC does not start: $DXC"
 
-# 4. The build.
+# 4. The build. LARP_BUILD names the larp release this runtime is ported from; it is only
+# printed (play.log's first line and SlaktarnVI's version line), never part of a cache key.
+# Bump it with the next runtime port.
+export LARP_BUILD="${LARP_BUILD:-v1.3.1-linux}"
 cd "$ROOT"
 cargo xwin build --locked --release -p larp --target x86_64-pc-windows-msvc
 [[ -f "$ROOT/target/x86_64-pc-windows-msvc/release/larp.exe" ]] || fail "the build made no larp.exe"
